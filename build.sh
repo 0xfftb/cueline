@@ -26,8 +26,8 @@ ROBOTO_SHA=a9603db0f52e244064de480253ab7f48e6c21c22e24528207cab06d39abc7bb7
 REF_TOOLS="sh4-linux-gnu-gcc 13.3.0 / binutils 2.42 (Ubuntu 24.04), Python 3.12, Pillow 12.1.1, numpy, fontTools 4.61.1"
 
 # ---- the two reference builds (same sources, same toolchain) ---------------------------------------------------
-# release = R24R3r  (labels MAIN 2.33 / GUI 2.27 = bump 46, installs straight over Cueline 2.4)
-REL_TAG=R24R3r;  REL_BUMP=46; REL_ID="Cueline-2.4 20261125-0143 40366745"
+# release = R24R3r  (labels MAIN 2.34 / GUI 2.28 = bump 47, installs straight over 2.33/2.27)
+REL_TAG=R24R3r;  REL_BUMP=47; REL_ID="Cueline-2.4 20261125-0143 40366745"
 REL_SHA=85727034d6c8e73578b966bf5473823242fb1821959e886b0c5690565688d40c
 DEV_TAG=R24R3n; DEV_BUMP=45; DEV_ID="R24R3n 20261125-0146 40366745"
 DEV_SHA=9980fb52e7a01c166ae2f568d8d6af7b15051df993c5861893e47f1f0d3cf6a0

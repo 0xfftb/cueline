@@ -175,24 +175,38 @@ rw_icok:
 	add	#4,r0
 8:	mov	#-1,r0			! (re)apply below
 	mov.l	r0,@r3
-7:	mov.l	@r3,r0			! our state already applied?
-	cmp/eq	#3,r0
-	bt	rw_next
-	mov	#3,r0
-	mov.l	r0,@r3
-	bsr	rw_bufof
+7:	bsr	rw_bufof		! r0 = our RAMB buffer for row r4 (clobbers r1)
 	nop
-	mov.l	r0,@(12,r3)		! entry small
+	mov	r0,r6
+	mov.l	@r3,r0			! our state already applied?
+	cmp/eq	#3,r0
+	bf	71f
+	mov.l	@(12,r3),r1		! ArtReq.small == our buffer?
+	cmp/eq	r6,r1
+	bf	71f
 	mov	r2,r7
 	add	#0x20,r7
-	mov.l	r0,@r7			! S+0x20 small
+	mov.l	@r7,r1			! S+0x20 small == our buffer?
+	cmp/eq	r6,r1
+	bf	71f
+	mov	r2,r7
+	add	#0x1c,r7
+	mov.l	@r7,r1			! S+0x1C has_art != 0?
+	tst	r1,r1
+	bf	rw_next
+71:	mov	#3,r0
+	mov.l	r0,@r3
+	mov.l	r6,@(12,r3)		! entry small
+	mov	r2,r7
+	add	#0x20,r7
+	mov.l	r6,@r7			! S+0x20 small
 	mov.l	rw_big,r0
 	mov.l	r0,@(16,r3)		! entry big
 	mov.l	r0,@(4,r7)		! S+0x24 big
 	mov	r2,r7
 	add	#0x1c,r7
 	mov	#1,r0
-	mov.b	r0,@r7			! S+0x1C has_art
+	mov.l	r0,@r7			! S+0x1C has_art
 	mov	r2,r7
 	add	#0x0c,r7
 	mov.b	@r7,r0

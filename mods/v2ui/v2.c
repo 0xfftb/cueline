@@ -5587,18 +5587,9 @@ extern u32 v2_epoch;
 /* P10: a rowwave cell with (almost) nothing but black and one flat line: at most 3 of its 20 rows lit */
 static int cell_blank(const volatile u16 *c)
 {
-	int y, x, rows = 0;
-	if (c[1444] == 0xC138)
+	if (c[1444] == 0xC138 && c[1852] == 0xC138)
 		return (c[1445] & 3) == 0;
-	for (y = 0; y < 20; y++) {
-		int lit = 0;
-		for (x = 0; x < 112 && !lit; x += 3) {
-			u16 p = c[y * 112 + x];
-			lit = (p >> 11) > 6 || ((p >> 5) & 63) > 12 || (p & 31) > 6;
-		}
-		rows += lit;
-	}
-	return rows <= 3;
+	return 1;
 }
 
 
@@ -6211,7 +6202,9 @@ static u32 row_th(const volatile u8 *sl)
 static void cell_img(const volatile u16 *src, int x0, int y0, int row_y, int row_h)
 {
 	int y, x;
-	if (src[1444] == 0xC138) {
+	if (src[1444] != 0xC138 || src[1852] != 0xC138)
+		return;
+	{
 		static const u16 bp[8] = { 0x13F6, 0x2C78, 0x44F9, 0x5D5A, 0x7DDB, 0x963C, 0xAEBD, 0xC71E };
 		u16 fl = src[1445], bg0 = dm(0), c_lo = dm(0x02DB), c_mi = dm(0xFD00), c_hi = dm(0xFFFF);
 		if (fl & 2) {
@@ -6256,23 +6249,6 @@ static void cell_img(const volatile u16 *src, int x0, int y0, int row_y, int row
 			int ay = row_y + (row_h - asz) / 2;
 			image(src, 38, 38, 38, x0 + 92, ay, asz, asz);
 		}
-		return;
-	}
-	if (!ov_full) {
-		image(src, 112, 20, 112, x0, y0, 112, 20);
-		return;
-	}
-	dmark(y0, 20);
-	for (y = 0; y < 20; y++) {
-		int j = y < 10 ? 2 * (9 - y) : 2 * (y - 10);	/* rows above the bottom */
-		const volatile u16 *sr = src + (19 - j) * 112, *a = src + y * 112;
-		u16 *d = fb + (y0 + y) * W + x0;
-		if (y0 + y < 0 || y0 + y >= 480)
-			continue;
-		for (x = 0; x < 86; x++)
-			d[x] = sr[x];
-		for (; x < 112; x++)
-			d[x] = a[x];
 	}
 }
 
@@ -7998,6 +7974,7 @@ static void browse(void)
 				h = hmix(h, a[0] ^ ((u32)a[720] << 16));
 				h = hmix(h, a[1444] ^ ((u32)a[1445] << 16));
 				h = hmix(h, a[1680] ^ ((u32)a[1764] << 16));
+				h = hmix(h, a[1852]);
 			}
 			{	/* the rowmeta text (BPM / KEY): hashed itself -- hslot(sl + 0x1A0) read a length that is
 				 * not the meta's (0): a buffer painted before the KEY arrived stayed stale (Mac QA) */
@@ -8888,10 +8865,12 @@ static int inputs_changed(void)
 	CRUMB(18);
 	h = spots(h, (const volatile u32 *)MODEL, 0x2E3C / 4, 1);	/* the GUI's whole model copy */
 	CRUMB(19);
-	for (k = 0; k < 9; k++) {	/* row cells (112 x 20): rows 4, 10, 15, every 8th pixel pair */
+	for (k = 0; k < 9; k++) {	/* row cells (0xC138 packed art + wave): pixels, header magic/flags, wave, trailer magic */
 		h = spots(h, (const volatile u32 *)((u32)SMALL_ART(k) + 4 * 224), 14, 4);
 		h = spots(h, (const volatile u32 *)((u32)SMALL_ART(k) + 10 * 224), 14, 4);
 		h = spots(h, (const volatile u32 *)((u32)SMALL_ART(k) + 15 * 224 + 4), 14, 4);
+		h = hmix(h, *(const volatile u32 *)((u32)SMALL_ART(k) + 2888));
+		h = hmix(h, *(const volatile u32 *)((u32)SMALL_ART(k) + 3704));
 	}
 	h = spots(h, (const volatile u32 *)ART_BIG, 32, 211);
 	h = spots(h, (const volatile u32 *)OV_HDR, 4, 1);

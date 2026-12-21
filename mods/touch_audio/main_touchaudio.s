@@ -4108,11 +4108,21 @@ rv_send:
 	add	r0,r1
 	jsr	@r1
 	nop
+	mov	r13,r4			! r4 = our RAMB buffer for row r13 (1..8)
+	add	#-1,r4
+	mov.w	rv_1180,r0
+	mulu.w	r0,r4
+	sts	macl,r4
+	mov.l	rv_ramb,r0
+	add	r0,r4
 	mov.w	rv_220,r0
 	mulu.w	r0,r13
 	sts	macl,r1
 	mov.l	rv_side,r2
 	add	r2,r1			! S of row n
+	mov	#1,r0
+	mov.l	r0,@(0x1c,r1)		! S+0x1C has_art = 1
+	mov.l	r4,@(0x20,r1)		! S+0x20 small = RAMB_buf(n)
 	add	#0x0c,r1
 	mov.b	@r1,r0
 	or	#2,r0
@@ -4123,6 +4133,9 @@ rv_send:
 	mov.l	rv_model,r0		! the same in the model the packer reads
 	sub	r2,r1			! (FUN_084D11CC copies the UI slots there
 	add	r0,r1			! only on a UI change)
+	mov	#1,r2
+	mov.l	r2,@(0x10,r1)		! model S+0x1C has_art = 1 (r1 is model S+0x0C)
+	mov.l	r4,@(0x14,r1)		! model S+0x20 small = RAMB_buf(n)
 	mov.b	@r1,r2
 	mov	r0,r3
 	mov	r2,r0
@@ -4171,8 +4184,10 @@ rv_sync:
 	nop
 rv_cf:		.word 0xCF
 rv_220:		.word 0x220
+rv_1180:	.word 0x1180
 rv_cellw:	.word 0x1180 / 4
 	.p2align 2
+rv_ramb:	.long RAMB
 rv_btpl:	.long B_TP
 rv_medl:	.long MED
 rv_quiet:	.long TADEC+0x1C	! q_quiet
@@ -4918,15 +4933,16 @@ rw_draw:
 	mov.l	rd_buf,r1
 	add	r1,r11
 8:
+	mov.w	rd_hm0,r1		! invalidate header & trailer magic before writing (no partial-cell tear)
+	add	r11,r1
+	mov	#0,r0
+	mov.w	r0,@r1			! u16[1444] = 0
+	mov.w	rd_tm0,r1
+	add	r11,r1
+	mov.w	r0,@r1			! u16[1852] = 0
 	add	#-16,r15		! @0 first wave column, @4 / @8 the colour /
 	mov	#0,r0			!   PWAV column steps (10-bit fixed point), @12 the end column
 	mov.l	r0,@r15
-	mov	#RD_W,r0
-	mov.l	r0,@(12,r15)
-	mov.w	rd_k12m,r0
-	mov.l	r0,@(4,r15)
-	mov.w	rd_k4m,r0
-	mov.l	r0,@(8,r15)
 	mov	#RD_W-26,r0		! 38x38 artwork + packed 86-col wave inside the 0x1180-byte cell:
 	mov.l	r0,@(12,r15)		!   u16[0..1443] = 38x38 RGB565 art, u16[1444] = 0xC138 magic,
 	mov.w	rd_k12am,r0		!   u16[1445] = flags (bit0 art, bit1 wave), u16[1680..1851] = 86x2 wave
@@ -4958,12 +4974,11 @@ rw_draw:
 	bf/s	3b
 	add	#2,r2
 	mov	#0,r4			! flags = 0
-4:	mov.w	rd_mag,r0		! header at r11 + 2888 (u16[1444..1447])
+4:	mov	#0,r0			! header at r11 + 2888 (magic published at end of rw_draw)
 	mov.w	r0,@r2
 	add	#2,r2
 	mov.w	r4,@r2
 	add	#2,r2
-	mov	#0,r0
 	mov.w	r0,@r2
 	add	#2,r2
 	mov.w	r0,@r2
@@ -4981,14 +4996,11 @@ rd_col:	mov	#TP_RWC,r0
 	nop
 	.p2align 1
 rd_1180m:	.word 0x1180
-rd_224m:	.word RD_W * 2
-rd_brw4m:	.word B_RW4
-rd_k12m:	.word 10971
-rd_k4m:	.word 3657
 rd_k12am:	.word 14288
 rd_k4am:	.word 4763
 rd_artn:	.word 1444		! 38 * 38 pixels
-rd_mag:		.word 0xC138		! packed 38x38 art + 86-col wave magic
+rd_hm0:		.word 2888		! header magic offset (u16[1444])
+rd_tm0:		.word 3704		! trailer magic offset (u16[1852])
 	.p2align 2
 rd_3bp:	.long rd_3b - rd_3bp
 rd_c1:
@@ -5191,7 +5203,14 @@ rd_next:	add	#1,r13
 	bt	9f
 	bra	rd_col
 	nop
-9:	add	#16,r15
+9:	mov.w	rd_mag2,r0		! publish header + trailer magic ONLY after art + all 86 cols are written
+	mov.w	rd_hm,r1
+	add	r11,r1
+	mov.w	r0,@r1			! u16[1444] = 0xC138
+	mov.w	rd_tm,r1
+	add	r11,r1
+	mov.w	r0,@r1			! u16[1852] = 0xC138
+	add	#16,r15
 	mov.l	@r15+,r14
 	mov.l	@r15+,r13
 	mov.l	@r15+,r12
@@ -5200,22 +5219,15 @@ rd_next:	add	#1,r13
 	lds.l	@r15+,pr
 	rts
 	nop
-rd_1180:	.word 0x1180
-rd_224:		.word RD_W * 2
 rd_brwave:	.word B_RWAVE
 rd_brw4:	.word B_RW4
-rd_k12:		.word 10971		! 1200 / 112 * 1024
-rd_k4:		.word 3657		! 400 / 112 * 1024
-rd_k12a:	.word 14288		! 1200 / 86 * 1024
-rd_k4a:		.word 4763		! 400 / 86 * 1024
 rd_330:		.word 660		! 20 / 31 * 1024
 rd_k1:		.word 0x2000		! RGB wave kind
 rd_hfl:		.word 2890		! flags offset (u16[1445])
 rd_wof:		.word 3360		! wave offset (u16[1680])
-	.p2align 2
-rd_pal:		.short 0x1A5F, 0x229F, 0x2AFF, 0x3B5F	! whiteness 0-7: light blue
-		.short 0x5BBF, 0x7C1F, 0xA51F, 0xDEFF	!   to near white
-		.short 0x4208				! no PWAV: grey
+rd_mag2:	.word 0xC138		! packed 38x38 art + 86-col wave magic
+rd_hm:		.word 2888		! header magic offset (u16[1444])
+rd_tm:		.word 3704		! trailer magic offset (u16[1852])
 	.p2align 2
 rd_buf:		.long RAMB+0x0	! the rows' 112x20 buffers (0x1180 each)
 rd_artok:	.long RAMB+0x10094	! rw_art: the row's artwork decoded
