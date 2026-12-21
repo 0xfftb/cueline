@@ -3974,8 +3974,13 @@ rv_rows:
 	bsr	browse_key		! hits: cells kept for the medium the list
 	nop				! shows (none while its key settles)
 	tst	r4,r4
-	bt	rv_deb
-	mov.l	rv_uiw1,r1		! TAG LIST (class 3): bypass cache hits so live-slot title validation always runs
+	bf	1f
+	mov.l	rv_medl1,r1		! mid-debounce (MED+44 != MED+52) -> wait; settled at 0 -> canon_key (own USB/SD)
+	mov.l	@(44,r1),r0
+	mov.l	@(52,r1),r2
+	cmp/eq	r2,r0
+	bf	rv_deb
+1:	mov.l	rv_uiw1,r1		! TAG LIST (class 3): bypass cache hits so live-slot title validation always runs
 	mov.l	@r1,r0
 	cmp/eq	#3,r0
 	bt	rv_deb
@@ -4051,6 +4056,7 @@ rv_deb:	mov	r12,r1			! misses: only once the wanted rows have held
 rv_reqo1:	.word 0xB0
 	.p2align 2
 rv_uiw1:	.long 0x0B54336C
+rv_medl1:	.long MED
 2:	mov.l	@(60,r1),r0
 	sub	r0,r3
 	mov	#RW_SETTLE,r0
@@ -4121,9 +4127,14 @@ rv_uiw1:	.long 0x0B54336C
 	mov.l	r10,@-r15
 	bsr	browse_key		! the list's medium
 	nop
-	tst	r4,r4			! medium key still settling: wait
-	bt	rv_nom
-	bsr	set_medium
+	tst	r4,r4			! medium key 0: mid-debounce (MED+44 != MED+52) -> wait; settled at 0 -> own USB/SD
+	bf	rv_sm0
+	mov.l	rv_medl,r1
+	mov.l	@(44,r1),r0
+	mov.l	@(52,r1),r2
+	cmp/eq	r2,r0
+	bf	rv_nom
+rv_sm0:	bsr	set_medium
 	nop
 	tst	r0,r0
 	bf	rv_sm

@@ -89,26 +89,28 @@ rw_ex0:	bra	rw_ret
 	mov.l	@r4,r0
 	cmp/eq	#3,r0
 	bt	7f
+	mov.l	@(4,r1),r6		! active list side from DBctx + 4 (0..7, same as stock 0x082574E8)
 	mov.l	rw_cache,r0
-	add	r0,r1			! r1 = side 0 cache: count, then rows
-	bsr	rw_tmatch		! T = side 0 matches (up to 4 UTF-16 chars)
-	nop
-	movt	r6
-	mov.w	rw_acc1,r0
-	add	r0,r1			! r1 = side 1 cache
-	bsr	rw_tmatch		! T = side 1 matches
-	nop
-	movt	r3
-	tst	r6,r6
+	add	r0,r1			! r1 = DBctx + 0x124E0 (side 0 cache: count, then rows)
+	mov	#7,r0
+	cmp/hi	r0,r6			! active side in 0..7?
 	bt	4f
-	tst	r3,r3
-	bf	rw_unk			! ambiguous: both sides match -> do not guess
 	mov.w	rw_acc1,r0
-	sub	r0,r1			! back to side 0
-	bra	6f
+	mulu.w	r0,r6
+	sts	macl,r6			! r6 = active_side * 0xACC
+	add	r6,r1			! r1 = active side cache
+	bsr	rw_tmatch		! T = active side matches (up to 4 UTF-16 chars)
 	nop
-4:	tst	r3,r3
-	bf	6f
+	bt	6f
+	sub	r6,r1			! restore r1 = side 0 cache for fallback
+4:	bsr	rw_tmatch		! fallback: side 0 cache
+	nop
+	bt	6f
+	mov.w	rw_acc1,r0
+	add	r0,r1			! fallback: side 1 cache
+	bsr	rw_tmatch
+	nop
+	bt	6f
 	bra	rw_unk
 	nop
 	.p2align 1
@@ -191,7 +193,7 @@ rw_icok:
 	mov	r4,r1			! r7 = &want[n]
 	shll2	r1
 	add	r1,r7
-	bsr	rw_sig			! r0 = 32-bit identity fingerprint (UI mode + title len + up to 16 chars)
+	bsr	rw_sig			! r0 = 32-bit FNV-1a fingerprint (UI mode + full title up to 0xCF chars)
 	nop
 	mov.l	r0,@-r15		! @r15 = new sig
 	mov.l	@(T_WANT,r7),r0
