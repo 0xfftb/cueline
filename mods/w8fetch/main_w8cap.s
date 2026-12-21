@@ -87,11 +87,26 @@ w8cap:
 	add	#2,r0
 	mov.l	c_mk,r1
 	or	r1,r0
+	mov.l	@(36,r14),r3		! verify request tid + rbid still match current target (no late-reply key hijack)
+	mov.l	@(KEY,r8),r1
+	shll8	r1
+	shlr8	r1
+	cmp/eq	r3,r1
+	bf	2f
 	mov.l	@(40,r14),r2
+	mov.l	@(RBID,r8),r1
+	cmp/eq	r2,r1
+	bf	2f
 	mov	r8,r1
 	add	#0x78,r1
-	mov.l	r2,@(4,r1)		! the rbid first, then the key word
-	mov.l	r0,@r1
+	mov	#0,r4
+	mov.l	r4,@r1			! invalidate MK marker before updating tid/rbid
+	mov	r8,r4
+	add	#0x40,r4
+	add	#0x40,r4		! r4 = W8N (W8S + 0x80)
+	mov.l	r3,@(MK_TID,r4)		! W8S + 0xBC: request tid
+	mov.l	r2,@(4,r1)		! W8S + 0x7C: rbid
+	mov.l	r0,@r1			! W8S + 0x78: "MK" | code LAST
 2:	bsr	dg_beg			! 2.02 (#34): the DB diagnostic word W8D, a new reply
 	nop
 	.ifdef	W8NOPWV5		! TEST ONLY (2.02 bench): the PWV5 block dropped, as a CDJ-3000's empty
@@ -162,6 +177,16 @@ nogrid:	mov	r9,r4			! no PWV5 / PWV7: close, no grid
 	bf	6f			! the last one still untaken
 	cmp/eq	#3,r0
 	bf	6f			! nobody waits for it
+	mov.l	@(36,r14),r2		! verify request tid matches current target KEY & 0x00FFFFFF
+	mov.l	@(KEY,r8),r0
+	shll8	r0
+	shlr8	r0
+	cmp/eq	r2,r0
+	bf	6f			! late reply from another master/slot/media -> drop immediately
+	mov.l	@(40,r13),r2		! verify reply rbid matches current target RBID
+	mov.l	@(RBID,r8),r0
+	cmp/eq	r2,r0
+	bf	6f
 	mov.l	r10,@(RPTR,r8)
 	mov.l	@(44,r13),r2
 	mov.l	r2,@(RSIZE,r8)
@@ -170,6 +195,9 @@ nogrid:	mov	r9,r4			! no PWV5 / PWV7: close, no grid
 	mov	r8,r1
 	add	#0x40,r1
 	mov.l	r9,@(GPTR,r1)
+	add	#0x40,r1		! r1 = W8N (W8S + 0x80)
+	mov.l	@(36,r14),r2		! store request tid at W8N+RTID for w8send re-verification
+	mov.l	r2,@(RTID,r1)
 	mov	#1,r2
 	bra	7f
 	mov.l	r2,@(RDY,r8)

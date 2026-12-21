@@ -160,7 +160,7 @@
 	.equ	TP_CACHE, 124		! rowwave: the row cache (malloc'd once; 0 not yet, 1 failed)
 	.equ	RC_N, 1024		!   entries, direct-mapped by id & (RC_N - 1)
 	.equ	RC_E, 0x11F0		!   entry: id, medium key, 8 B free, cell 0x1180, text 0x60
-	.equ	RW_SETTLE, 120		! ms the wanted rows must hold before a file is read
+	.equ	RW_SETTLE, 80		! ms the wanted rows must hold before a file is read
 	.equ	TP_PDB, 72		! export.pdb, opened once and kept open: the
 					! firmware's own database layer uses that file
 					! too, and closing it from here breaks its loads
@@ -2536,6 +2536,9 @@ sm_notb:
 	mov	#0,r3
 	mov	#TP_XS,r0		! the index: rebuilt for this medium
 	mov.l	r3,@(r0,r9)
+	mov.l	@(D_TICK,r8),r0		! reset retry deadline to current tick (safe across 24.9-day wrap)
+	mov.l	@r0,r0
+	mov.l	r0,@(TP_XRETRY,r9)
 	mov	#TP_BAD,r0
 	mov.l	r3,@(r0,r9)
 	mov	#TP_KS,r0		! the key names: read again from this medium
@@ -2766,7 +2769,40 @@ tp_resolve:
 	nop
 	mov	r1,r0
 1:	mov.l	r0,@(TP_FH,r9)
-	mov	r0,r4			! rewind: the handle is reused
+	mov	#TP_XS,r0		! fast path: index ready -> read only the indexed page (skip 4 KB header)
+	mov.l	@(r0,r9),r0
+	cmp/eq	#2,r0
+	bf	tr_hdr
+	mov.l	@(TP_PS,r9),r12
+	tst	r12,r12
+	bt	tr_hdr
+	mov.w	tr_4096b,r0
+	cmp/hi	r0,r12
+	bt	tr_hdr
+	mov.l	tr_idmax16,r0
+	cmp/hi	r0,r10
+	bt	tr_hdr
+	mov	#TP_IDX,r0
+	mov.l	@(r0,r9),r1
+	tst	r1,r1
+	bt	tr_hdr
+	mov	r10,r0
+	add	r0,r0
+	mov.w	@(r0,r1),r0
+	extu.w	r0,r0
+	tst	r0,r0
+	bt	tr_hdr
+	mov.l	r0,@(TP_P,r9)
+	mov.l	r0,@(TP_LAST,r9)
+	mov	#32,r0
+	shll8	r0
+	mov.l	r0,@(TP_N,r9)
+	mov.l	tr_medl,r1
+	mov	#0,r0
+	mov.l	r0,@(40,r1)
+	bra	tr_page
+	nop
+tr_hdr:	mov.l	@(TP_FH,r9),r4		! rewind: the handle is reused
 	mov	#0,r5
 	mov	#0,r6
 	fw	D_FSEEK
@@ -2996,11 +3032,21 @@ tr_found:
 	add	#36,r6
 	bsr	tr_str
 	nop
+	mov.l	tr_shr,r1		! audio preview needs only the audio path (skip dead INFO ANLZ reads)
+	mov	#1,r0
+	mov.l	r0,@(32,r1)
+	mov.l	r0,@(TP_OK,r9)
+	bra	tr_out
+	nop
 tr_fanlz:
 	mov	#TP_RW,r0		! a browse row: its right-hand text first
 	mov.l	@(r0,r9),r0
 	tst	r0,r0
 	bt	1f
+	mov	#TP_RWN,r0		! warm-up row 9 has no live UI slot: skip TAG LIST live-slot check
+	mov.l	@(r0,r9),r0
+	cmp/eq	#9,r0
+	bt	2f
 	mov.l	tr_ui,r0		! V3rc3: a TAG LIST row (UI class 3; browse_key took the own
 	mov.l	@r0,r0			! USB / SD for it): only when the export row's title (string 17)
 	cmp/eq	#3,r0			! starts as the list row's -- else the track is another medium's
@@ -3029,53 +3075,84 @@ tr_fanlz:
 	mov.w	@(r0,r3),r0		! its length
 	extu.w	r0,r1
 	add	#0x2A,r3
-	mov	#6,r0
+	tst	r1,r1
+	bt	tr_out			! empty live slot: reject (never match an arbitrary export track)
+	mov	#64,r0			! compare full title up to 64 chars (+ NUL terminator when len < 64)
+	mov	r1,r4
 	cmp/hi	r0,r1
-	bf	3f
-	mov	#6,r1
-3:	tst	r1,r1
-	bt	2f
+	bf	4f
+	mov	#64,r1
 4:	mov.w	@r2+,r0
 	mov.w	@r3+,r5
 	cmp/eq	r5,r0
 	bf	tr_out			! another track: no cell, no text
 	dt	r1
 	bf	4b
+	mov	#64,r0
+	cmp/hs	r0,r4			! if slot title < 64 chars, require export title to end here too
+	bt	2f
+	mov.w	@r2,r0
+	tst	r0,r0
+	bf	tr_out
 2:	mova	tr_rmb,r0		! (the row is still whole in the page buffer)
 	mov.l	@r0,r1
 	add	r0,r1
 	jsr	@r1			! rw_meta
 	nop
-1:	mov	r14,r4			! ANLZ path (string 14) -> B_APATH
+1:	mov	r14,r4			! ANLZ path (string 14) -> B_APATH (.DAT)
 	mov	#14,r5
 	ld	r6,D_BUF
 	mov.w	tr_bap,r0
 	add	r0,r6
 	bsr	tr_str
 	nop
-	mov	#TP_RW,r0
+	mova	tr_pv4b,r0		! colour-first: try .2EX / .EXT (BLUE returns TP_RWC=0 without opening)
+	mov.l	@r0,r1
+	add	r0,r1
+	jsr	@r1
+	nop
+	mov.l	@(TP_PEND,r9),r0	! transient short read in .2EX/.EXT: abort without degrading to .DAT
+	tst	r0,r0
+	bf	tr_out
+	mov	#TP_RWC,r0
 	mov.l	@(r0,r9),r0
 	tst	r0,r0
-	bf	1f
-	mov.l	tr_shr,r1
-	mov	#1,r0
-	mov.l	r0,@(32,r1)		! audio path valid: the track can play
-	mov.l	r0,@(TP_OK,r9)
-1:	bsr	tr_pwav
-	nop
-	mova	tr_pv4b,r0		! tr_pwv4 for a browse row AND the INFO track:
-	mov.l	@r0,r1			! PWV4 colour preview -> B_RW4 (TP_RWC); the
-	add	r0,r1			! strip is then coloured by band (tp_d3c)
-	jsr	@r1
+	bf	tr_out			! colour preview loaded: skip .DAT read completely
+	ld	r4,D_BUF		! fallback: restore ".DAT" suffix in B_APATH before tr_pwav
+	mov.w	tr_bap,r0
+	add	r0,r4
+	mov	r4,r1
+1:	mov.w	@r1+,r0
+	tst	r0,r0
+	bf	1b
+	mov	r1,r0			! guard short/empty ANLZ path (require >= 7 UTF-16 units = 14 B and '.')
+	sub	r4,r0
+	mov	#14,r2
+	cmp/hs	r2,r0
+	bf	tr_out
+	add	#-10,r1			! r1 -> '.' before 3-char ext + NUL
+	mov.w	@r1,r0
+	cmp/eq	#'.',r0
+	bf	tr_out
+	add	#2,r1			! r1 -> 'D'
+	mov	#'D',r0
+	mov.w	r0,@r1
+	mov	#'A',r0
+	mov.w	r0,@(2,r1)
+	mov	#'T',r0
+	mov.w	r0,@(4,r1)
+	bsr	tr_pwav
 	nop
 	bra	tr_out
 	nop
-tr_close:				! (export.pdb stays open, see TP_PDB)
+tr_close:				! terminal not-found / bad header (NOT pending: TP_PEND stays 0)
 	mov.l	tr_medl,r1		! no walk pending
 	mov	#0,r0
 	mov.l	r0,@(36,r1)
+	bra	tr_out
+	nop
 tr_short:
-	mov	#1,r0			! pending: the caller asks again next pass
+	mov	#2,r0			! transient short read (TP_PEND=2 -> charges retry budget even on resumed walk)
 	mov.l	r0,@(TP_PEND,r9)
 tr_out:
 	lds.l	@r15+,pr
@@ -3465,10 +3542,19 @@ tr_pwav:
 	mov	#12,r6
 	mov.l	@(TP_FH,r9),r7
 	fw	D_FREAD
-	mov	#12,r1			! a short read: no tag (fread clobbers r6)
+	mov	#12,r1			! a short read (1..11 B): transient failure; 0 B = clean EOF (no tag)
 	cmp/eq	r1,r0
+	bt	11f
+	tst	r0,r0
+	bt	8f
+	mov	#TP_RW,r0		! partial tag header on browse row -> TP_PEND = 2 (do not cache blank)
+	mov.l	@(r0,r9),r0
+	cmp/pl	r0
 	bf	8f
-	mov.l	@(4,r11),r1		! big-endian header length
+	mov	#2,r0
+	bra	8f
+	mov.l	r0,@(TP_PEND,r9)
+11:	mov.l	@(4,r11),r1		! big-endian header length
 	swap.b	r1,r1
 	swap.w	r1,r1
 	swap.b	r1,r1
@@ -3510,7 +3596,17 @@ tr_pwav:
 	fw	D_FREAD
 	mov.l	tw_diag,r1
 	mov.l	r0,@(0x14,r1)
+	mov.w	tw_400,r1		! require full 400-byte PWAV read (short read -> TP_PEND=2 on browse row)
+	cmp/eq	r1,r0
+	bt	55f
 	mov	#TP_RW,r0
+	mov.l	@(r0,r9),r0
+	cmp/pl	r0
+	bf	8f
+	mov	#2,r0
+	bra	8f
+	mov.l	r0,@(TP_PEND,r9)
+55:	mov	#TP_RW,r0
 	mov.l	@(r0,r9),r0
 	tst	r0,r0
 	mov	#1,r0
@@ -3791,16 +3887,16 @@ row_waves:
 	mov.l	r12,@-r15
 	mov.l	r13,@-r15
 	mov.l	r14,@-r15
-	mov.l	rv_quiet,r1		! TchDec out of the file layer before the rows'
+	mov.l	rv_quiet0,r1		! TchDec out of the file layer before the rows'
 	mov.w	@r1,r0			! pdb / ANLZ / artwork reads (q_quiet; not with
 	cmp/eq	#-1,r0			! the blob absent: erased cave)
 	bt	0f
 	jsr	@r1
 	nop
 0:	ld	r9,D_BUF
-	mov.l	rv_btpl,r0
+	mov.l	rv_btpl0,r0
 	add	r0,r9			! r9 = TP state
-	mov.l	rv_medl,r1		! the medium gone (pulled, swapped) while the
+	mov.l	rv_medl0,r1		! the medium gone (pulled, swapped) while the
 	mov.l	@r1,r0			! index is ready: rebuilt -- idx_step drops
 	tst	r0,r0			! the index, the handle and the row cache
 	bt	1f
@@ -3811,9 +3907,9 @@ row_waves:
 	mov	#TP_XS,r0
 	mov	#0,r1
 	mov.l	r1,@(r0,r9)
-1:	mov.l	rv_tab,r12
+1:	mov.l	rv_tab0,r12
 	mov.l	@r12,r0			! has the UI hook run (its magic)?
-	mov.l	rv_magic,r1
+	mov.l	rv_magic0,r1
 	cmp/eq	r1,r0
 	bt	1f
 	mov	#TP_XS,r0		! no rowwave: the index is still built here,
@@ -3824,6 +3920,14 @@ row_waves:
 	nop
 	bra	rv_out
 	nop
+1:	mov.l	rv_uiw0,r1		! if outside browse (class != 2 and != 3), arm T_REENTER so returning forces resend
+	mov.l	@r1,r0
+	cmp/eq	#2,r0
+	bt	1f
+	cmp/eq	#3,r0
+	bt	1f
+	mov	#1,r0
+	mov.l	r0,@(0x0c,r12)
 1:	bsr	rw_mode			! WAVEFORM COLOR changed: rows redrawn
 	nop
 1:	mov	#TP_XS,r0
@@ -3834,41 +3938,63 @@ row_waves:
 	bf	2f
 	bsr	idx_step		! failed: tried again every 10 s; meanwhile
 	nop				! the rows take the full walk, slow but right
+	mov.l	rv_tab0,r12		! idx_step clobbers r12 (page size): MUST reload rv_tab!
+	mov	#TP_XS,r0		! if retry restarted index building (TP_XS != 3), return via rv_out
+	mov.l	@(r0,r9),r0
+	cmp/eq	#3,r0
+	bf	rv_out
 	bra	rv_rows
 	nop
 2:	bsr	idx_step
 	nop
 	bra	rv_out
 	nop
+	.p2align 2
+rv_quiet0:	.long TADEC+0x1C
+rv_btpl0:	.long B_TP
+rv_medl0:	.long MED
+rv_tab0:	.long RAMB+0x10000
+rv_magic0:	.long 0x52575633
+rv_uiw0:	.long 0x0B54336C
 rv_keys:
 	mov	#TP_KS,r0		! once: the key names (rows' right-hand text)
 	mov.l	@(r0,r9),r0
 	tst	r0,r0
 	bf	rv_rows
-	mova	rv_kb,r0
+	mova	rv_kb0,r0
 	mov.l	@r0,r1
 	add	r0,r1
 	jsr	@r1			! keys_build
 	nop
 	bra	rv_out
 	nop
+	.p2align 2
+rv_kb0:		.long keys_build - rv_kb0
 rv_rows:
 	bsr	browse_key		! hits: cells kept for the medium the list
 	nop				! shows (none while its key settles)
 	tst	r4,r4
 	bt	rv_deb
+	mov.l	rv_uiw1,r1		! TAG LIST (class 3): bypass cache hits so live-slot title validation always runs
+	mov.l	@r1,r0
+	cmp/eq	#3,r0
+	bt	rv_deb
 	bsr	canon_key
 	nop
 	mov	r4,r11			! r11 = the list's medium key
 	mov	#1,r13
-rv_hit:	mov	r13,r0			! every wanted row not drawn yet whose cell
-	shll2	r0			! is in the cache: copied in at once
-	add	r12,r0
-	mov.l	@(0x10,r0),r10		! want[n]
-	mov.l	@(0x34,r0),r1		! done[n]
+rv_hit:	mov	r13,r1			! snapshot T_REQ[n] BEFORE reading want[n] (seqlock order)
+	shll2	r1
+	mov.w	rv_reqo1,r0
+	add	r12,r1
+	mov.l	@(r0,r1),r2
+	mov.l	rv_rsnap,r0
+	mov.l	r2,@r0
+	mov.l	@(0x10,r1),r10		! want[n]
+	mov.l	@(0x34,r1),r2		! done[n]
 	tst	r10,r10
 	bt	rv_hnx
-	cmp/eq	r10,r1
+	cmp/eq	r10,r2
 	bt	rv_hnx
 	bsr	rv_sync			! (not before the row's new text is in the
 	nop				! model the packer reads)
@@ -3884,14 +4010,17 @@ rv_hit:	mov	r13,r0			! every wanted row not drawn yet whose cell
 	cmp/eq	r11,r1
 	bf	rv_hnx
 	mov	r0,r4
+	bsr	rv_chkreq		! re-verify want[n] == r10 AND T_REQ[n] == snap before copying!
+	nop
+	bf	rv_hnx
 	bsr	rc_rowp			! r5 = row n's cell, r7 = its text
 	add	#16,r4
-	mov.w	rv_cellw2,r6
-	bsr	rc_cpy
+	mova	rv_hcb,r0		! atomic cache copy + fresh generation stamp (returns T=1 if valid)
+	mov.l	@r0,r1
+	add	r0,r1
+	jsr	@r1
 	nop
-	mov	r7,r5
-	bsr	rc_cpy
-	mov	#24,r6
+	bf	rv_hnx
 	bsr	rv_latch
 	nop
 rv_hnx:	add	#1,r13
@@ -3918,32 +4047,60 @@ rv_deb:	mov	r12,r1			! misses: only once the wanted rows have held
 	mov.l	r2,@(56,r1)		! changed: its clock starts now
 	bra	rv_out
 	mov.l	r3,@(60,r1)
-rv_cellw2:	.word 0x1180 / 4
+	.p2align 1
+rv_reqo1:	.word 0xB0
+	.p2align 2
+rv_uiw1:	.long 0x0B54336C
 2:	mov.l	@(60,r1),r0
 	sub	r0,r3
 	mov	#RW_SETTLE,r0
 	cmp/hs	r0,r3
 	bf	rv_out
-	mov	#1,r13			! r13 = the first wanted row not drawn yet
-1:	mov	r13,r0
+	mov	#1,r4			! pick unfinished row with lowest retry[n] (fair round-robin, no starvation)
+	mov	#0,r13
+	mov	#-1,r5
+1:	mov	r4,r0
 	shll2	r0
 	add	r12,r0
-	mov.l	@(0x10,r0),r10		! want[n]
-	mov.l	@(0x34,r0),r1		! done[n]
-	tst	r10,r10
+	mov.l	@(0x10,r0),r1		! want[n]
+	mov.l	@(0x34,r0),r2		! done[n]
+	tst	r1,r1
 	bt	2f
-	cmp/eq	r10,r1
-	bf	3f
-2:	add	#1,r13
+	cmp/eq	r1,r2
+	bt	2f
+	add	#T_RETRY,r0
+	mov.l	@r0,r3			! retry[n]
+	cmp/hi	r3,r5			! best_retry > retry[n] (unsigned)?
+	bf	2f
+	mov	r3,r5
+	mov	r4,r13
+	mov	r1,r10
+2:	add	#1,r4
 	mov	#9,r0
-	cmp/hs	r0,r13
+	cmp/hs	r0,r4
 	bf	1b
+	tst	r13,r13
+	bf	3f
 	bsr	rv_warm			! V3rc2: every row drawn -- warm the cache with the medium's tracks
 	nop
 	bra	rv_cuej			! V4b1: every row drawn -- the loaded track's cues, then the key
 	nop
 3:	bsr	rc_alloc		! the cache, once
 	nop
+	mov	r13,r1			! snapshot T_REQ[n] before lookup/draw, then verify want[n] == r10
+	shll2	r1
+	mov.w	rv_reqo2,r0
+	add	r12,r1
+	mov.l	@(r0,r1),r1
+	mov.l	rv_rsnap,r0
+	mov.l	r1,@r0
+	bsr	rv_chkreq
+	nop
+	bf	rv_cuej
+	bsr	rc_rowp			! clear destination metadata text before lookup (no stale BPM/key)
+	nop
+	mov	#0,r0
+	mov.w	r0,@r7
 	mov	#TP_RWN,r0		! look it up as a browse row
 	mov.l	r13,@(r0,r9)
 	mov	#TP_RW,r0
@@ -3954,15 +4111,23 @@ rv_cellw2:	.word 0x1180 / 4
 	mov.l	r1,@(r0,r9)
 	mov	#TP_RWC,r0		! (no colour unless this lookup reads one)
 	mov.l	r1,@(r0,r9)
+	mov.l	r1,@(TP_PEND,r9)
+	mov.l	rv_artid,r0		! clear stale artwork id + ok before lookup
+	mov.l	r1,@r0
+	mov.l	r1,@(4,r0)
+	mov.l	rv_resok,r0		! TP_RESOK = 0 (set to 1 only when rw_meta resolves the row)
+	mov.l	r1,@r0
 	mov.l	r13,@-r15		! (tp_resolve uses r10-r14)
 	mov.l	r10,@-r15
 	bsr	browse_key		! the list's medium
 	nop
+	tst	r4,r4			! medium key still settling: wait
+	bt	rv_nom
 	bsr	set_medium
 	nop
 	tst	r0,r0
 	bf	rv_sm
-	mov	#0,r0			! not mounted: nothing to look up
+rv_nom:	mov	#3,r0			! medium settling / not mounted (TP_PEND=3: NEVER consumes retry budget!)
 	mov.l	r0,@(TP_PEND,r9)
 	bra	rv_smd
 	nop
@@ -3973,42 +4138,117 @@ rv_smd:	mov.l	@r15+,r10
 	mov	#TP_RW,r0
 	mov	#0,r1
 	mov.l	r1,@(r0,r9)
-	mova	rv_ab,r0		! its artwork, 20x20 (rw_art)
+	mov.l	rv_tab,r12
+	mov.l	@(TP_PEND,r9),r0	! 0 = done, 1 = 48-page walk continuation, 2 = I/O short read, 3 = medium settling
+	tst	r0,r0
+	bt	rv_res
+	cmp/eq	#1,r0			! 48-page budget continuation: resume next pass without charging retry
+	bt	rv_cuej
+	cmp/eq	#3,r0			! medium settling: wait without charging retry or latching blank
+	bt	rv_cuej
+	bsr	rv_bumprty		! TP_PEND == 2 (I/O short read): atomic SR-masked retry[n]++ with rv_chkreq
+	nop
+	cmp/pz	r0
+	bf	rv_cuej			! UI reassigned row n -> drop silently
+	mov	#RW_RETRY_MAX,r2
+	cmp/hs	r2,r0
+	bf	rv_cuej			! failures 1..29: retry next pass, run loaded-track cues
+	mov.l	rv_medl,r1		! failure 30: explicit terminal blank path (clear walk + all draw state, no cache)
+	mov	#0,r0
+	mov.l	r0,@(36,r1)
+	mov.l	rv_resok,r1
+	mov.l	r0,@r1
+	mov.l	rv_artid,r1
+	mov.l	r0,@(4,r1)
+	mov	#0,r1
+	mov	#TP_RWC,r0
+	mov.l	r1,@(r0,r9)
+	mov	#TP_RWOK,r0
+	mov.l	r1,@(r0,r9)
+	bsr	rc_rowp			! clear row metadata text so no partial text leaks
+	nop
+	mov	#0,r0
+	mov.w	r0,@r7
+	bra	rv_drw			! draws guaranteed blank cell -> rv_post sees TP_RESOK==0 -> rv_noc -> rv_latch (no cache)
+	nop
+	.p2align 1
+rv_reqo2:	.word 0xB0
+rv_res:	mov.l	rv_resok,r0		! only decode artwork when the row actually resolved
+	mov.l	@r0,r0
+	tst	r0,r0
+	bt	rv_drw
+	mova	rv_ab,r0		! its artwork, 38x38 (rw_art)
 	mov.l	@r0,r1
 	add	r0,r1
 	jsr	@r1
 	nop
+rv_drw:	mov	#TP_CACHE,r0		! draw into private rc_scr (row 9) when cache exists so UI never tears rw_draw
+	mov.l	@(r0,r9),r0
+	mov	#1,r1
+	cmp/hi	r1,r0
+	bf	rv_drwl
+	bsr	rw_draw
+	mov	#9,r4
+	mov.l	rv_tab,r12
+	bsr	rv_chkreq		! verify T_REQ[n] == snap && want[n] == r10 before touching live cell
+	nop
+	bf	rv_cuej
+	bsr	rc_scr
+	nop
+	mov	r0,r4			! src = private rc_scr
+	bsr	rc_rowp			! r5 = live RAMB_buf(n)
+	nop
+	mov	#0,r7			! r7 = 0: cell only (text already in row slot)
+	mova	rv_hcb,r0
+	mov.l	@r0,r1
+	add	r0,r1
+	jsr	@r1
+	nop
+	bf	rv_cuej
+	bra	rv_post
+	nop
+rv_drwl:
 	bsr	rw_draw
 	mov	r13,r4
 	mov.l	rv_tab,r12
-	! grey-row fix: done[n] is latched only once the colour (TP_RWC) resolved, or
-	! after RW_RETRY_MAX tries (a track without PWV4 settles, no loop); not
-	! latched, the row is retried on the next passes (an fopen that failed on
-	! handle contention recovers to colour). Only latched rows are cached.
+rv_post:
+	mov.l	rv_resok,r0		! unresolved terminal lookup (missing ID / TAG LIST mismatch): latch blank, do NOT cache
+	mov.l	@r0,r0
+	tst	r0,r0
+	bt	rv_noc
+	mov.l	rv_artid,r0		! transient JPU-busy artwork (ra_ok == -1): show wave now, retry art, do NOT cache yet
+	mov.l	@(4,r0),r0
+	cmp/eq	#-1,r0
+	bt	rv_rty
 	mov	#TP_RWC,r0
 	mov.l	@(r0,r9),r1
 	tst	r1,r1
-	bf	9f			! colour OK: latch
+	bf	9f			! colour OK: cache + latch
 	bsr	rw_isblue		! WAVEFORM COLOR BLUE: no colour to wait for
 	nop
 	bt	9f
-	mov	r13,r0
-	shll2	r0
-	add	r12,r0
-	add	#T_RETRY,r0
-	mov.l	@r0,r1
-	add	#1,r1			! retry[n]++
-	mov.l	r1,@r0
+rv_rty:	bsr	rv_bumprty		! atomic SR-masked retry[n]++ with rv_chkreq
+	nop
+	cmp/pz	r0
+	bf	rv_cuej			! UI reassigned row n -> drop silently
 	mov	#RW_RETRY_MAX,r2
-	cmp/hs	r2,r1
-	bt	9f
-	bsr	rv_send			! under the cap: shown, not latched (retried)
+	cmp/hs	r2,r0
+	bt	rv_cap
+	bsr	rv_send			! under the cap (1..29): shown, not latched (retried)
 	nop
-	bra	rv_out
+	bra	rv_cuej			! keep loaded-track cues/art responsive during retries
 	nop
-9:	bsr	rc_put			! kept for the next time the row shows
+rv_cap:	mov.l	rv_artid,r0		! retry cap hit: only cache if artwork wasn't JPU-busy (-1)
+	mov.l	@(4,r0),r0
+	cmp/eq	#-1,r0
+	bt	rv_noc
+9:	mov.l	rv_uiw,r1		! TAG LIST (class 3): do not insert into medium cache
+	mov.l	@r1,r0
+	cmp/eq	#3,r0
+	bt	rv_noc
+	bsr	rc_put			! kept for the next time the row shows
 	nop
-	bsr	rv_latch
+rv_noc:	bsr	rv_latch
 	nop
 ! V3rc1 (route A, re_deck): the LINK master's key for the 3000's harmonic KEY colours. The master
 ! track w8send targets (W8S +0x24 KEY = source player | slot << 8 | type << 16 | master << 24, +0x28
@@ -4082,11 +4322,69 @@ rv_out:
 	rts
 	nop
 
-! rv_latch: r13 = row n, r10 = its track id, r12 = the table: done[n] = id,
-! retry[n] = 0, then rv_send. rv_send: if row n still wants that track, its
-! right-hand text into the UI slot and the model (rw_mput) and the flags that
-! make the packer send the row's cell again. Clobbers r0-r7.
+! rv_chkreq: T = 1 iff want[r13] == r10 AND T_REQ[r13] == T_REQ_SNAP. Clobbers r0-r3.
+rv_chkreq:
+	mov	r13,r1
+	shll2	r1
+	add	r12,r1
+	mov.l	@(0x10,r1),r0
+	cmp/eq	r10,r0
+	bf	1f
+	mov.w	rv_reqo,r0
+	mov.l	@(r0,r1),r2
+	mov.l	rv_rsnap,r3
+	mov.l	@r3,r3
+	cmp/eq	r3,r2
+1:	rts
+	nop
+
+! rv_bumprty: atomic SR-masked retry[r13]++ after verifying rv_chkreq (want[n]==r10 && T_REQ[n]==snap).
+! Out: r0 = new retry count (>= 1), or -1 if UI reassigned row n. Keeps r8-r14. Clobbers r0-r3.
+rv_bumprty:
+	sts.l	pr,@-r15
+	stc	sr,r0
+	mov.l	r0,@-r15
+	mov.l	rv_klsr,r1
+	mov.l	@r1,r1
+	ldc	r1,sr
+	bsr	rv_chkreq
+	nop
+	bf/s	1f
+	mov	#-1,r0
+	mov	r13,r1
+	shll2	r1
+	add	r12,r1
+	add	#T_RETRY,r1
+	mov.l	@r1,r0
+	add	#1,r0
+	mov.l	r0,@r1
+1:	mov.l	@r15+,r1
+	ldc	r1,sr
+	lds.l	@r15+,pr
+	rts
+	nop
+
+! rv_latch / rv_send: atomic commit under uITRON kernel SR mask (*0xA80E5ECC = 0x400000A0,
+! identical to stock 0x085129D0: masks task switches while leaving audio DMA above level 10 live).
+! Checks want[n] == r10 AND T_REQ[n] == snap atomically before writing done[n], ArtReq[n],
+! UI slot S, and model S. Keeps r8-r14. Clobbers r0-r7.
 rv_latch:
+	bra	rv_commit
+	mov	#1,r6			! r6 = 1: latch done[n] + retry[n] = 0
+rv_send:
+	mov	#0,r6			! r6 = 0: send preview without latching
+rv_commit:
+	sts.l	pr,@-r15
+	stc	sr,r0
+	mov.l	r0,@-r15		! save caller SR
+	mov.l	rv_klsr,r1
+	mov.l	@r1,r1
+	ldc	r1,sr			! enter uITRON kernel critical section (~100 ns, pure RAM)
+	bsr	rv_chkreq		! still same track & request generation?
+	nop
+	bf	9f
+	tst	r6,r6
+	bt	1f
 	mov	r13,r0
 	shll2	r0
 	add	r12,r0
@@ -4094,16 +4392,8 @@ rv_latch:
 	add	#T_RETRY,r0
 	mov	#0,r1
 	mov.l	r1,@r0			! retry[n] = 0
-rv_send:
-	mov	r13,r0
-	shll2	r0
-	add	r12,r0
-	mov.l	@(0x10,r0),r1
-	cmp/eq	r10,r1			! still that row's track: send it again
-	bf	9f
-	sts.l	pr,@-r15
-	mov	r13,r4			! its right-hand text into the UI slot and
-	mova	rv_mp,r0		! the model (rw_mput)
+1:	mov	r13,r4			! its right-hand text into the UI slot and
+	mova	rv_mp,r0		! the model (rw_mput; pure RAM, no RTOS calls)
 	mov.l	@r0,r1
 	add	r0,r1
 	jsr	@r1
@@ -4115,6 +4405,16 @@ rv_send:
 	sts	macl,r4
 	mov.l	rv_ramb,r0
 	add	r0,r4
+	mov.l	rv_big,r5		! r5 = shared black big buffer (RAMB+0x9000)
+	mov	#20,r0			! update ArtReq[n] = 0x0B543438 + n*20
+	mulu.w	r0,r13
+	sts	macl,r1
+	mov.l	rv_ent0,r2
+	add	r2,r1
+	mov	#3,r0
+	mov.l	r0,@r1			! ArtReq state = 3
+	mov.l	r4,@(12,r1)		! ArtReq.small = RAMB_buf(n)
+	mov.l	r5,@(16,r1)		! ArtReq.big = RAMB+0x9000
 	mov.w	rv_220,r0
 	mulu.w	r0,r13
 	sts	macl,r1
@@ -4123,6 +4423,7 @@ rv_send:
 	mov	#1,r0
 	mov.l	r0,@(0x1c,r1)		! S+0x1C has_art = 1
 	mov.l	r4,@(0x20,r1)		! S+0x20 small = RAMB_buf(n)
+	mov.l	r5,@(0x24,r1)		! S+0x24 big = RAMB+0x9000 (never null!)
 	add	#0x0c,r1
 	mov.b	@r1,r0
 	or	#2,r0
@@ -4136,6 +4437,7 @@ rv_send:
 	mov	#1,r2
 	mov.l	r2,@(0x10,r1)		! model S+0x1C has_art = 1 (r1 is model S+0x0C)
 	mov.l	r4,@(0x14,r1)		! model S+0x20 small = RAMB_buf(n)
+	mov.l	r5,@(0x18,r1)		! model S+0x24 big = RAMB+0x9000 (never null!)
 	mov.b	@r1,r2
 	mov	r0,r3
 	mov	r2,r0
@@ -4144,8 +4446,10 @@ rv_send:
 	mov.b	@r3,r0
 	or	#0x10,r0
 	mov.b	r0,@r3
+9:	mov.l	@r15+,r0		! restore caller SR
+	ldc	r0,sr
 	lds.l	@r15+,pr
-9:	rts
+	rts
 	nop
 ! rv_sync: T = row n's (r13) new text has reached the model copy the packer
 ! reads (its title there equals the UI slot's). A cached cell is sent only
@@ -4185,9 +4489,16 @@ rv_sync:
 rv_cf:		.word 0xCF
 rv_220:		.word 0x220
 rv_1180:	.word 0x1180
+rv_reqo:	.word 0xB0
 rv_cellw:	.word 0x1180 / 4
 	.p2align 2
 rv_ramb:	.long RAMB
+rv_big:		.long RAMB+0x9000
+rv_uiw:		.long 0x0B54336C
+rv_artid:	.long RAMB+0x10090
+rv_rsnap:	.long RAMB+0x100D4
+rv_resok:	.long RAMB+0x100D8
+rv_hcb:		.long rv_hitcpy - rv_hcb
 rv_btpl:	.long B_TP
 rv_medl:	.long MED
 rv_quiet:	.long TADEC+0x1C	! q_quiet
@@ -4201,6 +4512,8 @@ rk_w8m:		.long 0x31463857	! 'W8F1'
 rv_w8b:		.long w8n_step - rv_w8b
 rv_side:	.long 0x0B5434EC	! row slots: S = this + n * 0x220
 rv_model:	.long 0x0B53FBA4	! their copy in the model (0x0B53FB50 + 0x54)
+rv_ent0:	.long 0x0B543438	! ArtReq[n] = this + n * 20
+rv_klsr:	.long 0xA80E5ECC	! uITRON kernel SR mask (0x400000A0, same as 0x085129D0)
 
 ! V4b1: rv_cuej -- far jump to rv_cue (it ends in rv_mkey)
 rv_cuej:
@@ -4330,23 +4643,56 @@ rv_warm:
 	mov.l	r1,@(r0,r9)
 	mov	#TP_RWC,r0
 	mov.l	r1,@(r0,r9)
+	mov.l	r1,@(TP_PEND,r9)
+	mov.l	rw_artid,r0		! clear stale artwork id + ok + TP_RESOK before warm lookup
+	mov.l	r1,@r0
+	mov.l	r1,@(4,r0)
+	mov.l	rw_resok,r0
+	mov.l	r1,@r0
+	bsr	rc_scr			! clear warm scratch text before lookup
+	nop
+	mov.w	rw_1180,r1
+	add	r1,r0
+	mov	#0,r1
+	mov.w	r1,@r0
 	mov.l	r10,@-r15		! (tp_resolve uses r10-r14)
-	bsr	set_medium
+	mova	rw_smb,r0
+	mov.l	@r0,r1
+	add	r0,r1
+	jsr	@r1
 	mov	r11,r4
 	tst	r0,r0
-	bt	7f
-	mov.l	@r15,r4
-	bsr	tp_resolve
+	bf	61f
+	mov	#1,r0
+	mov.l	r0,@(TP_PEND,r9)
+	bra	7f
+	nop
+61:	mov.l	@r15,r4
+	mova	rw_tpb,r0
+	mov.l	@r0,r1
+	add	r0,r1
+	jsr	@r1
 	nop
 7:	mov.l	@r15+,r10
 	mov	#TP_RW,r0
 	mov	#0,r1
 	mov.l	r1,@(r0,r9)
-	mova	rw_ab,r0		! its artwork, 20x20 (rw_art)
+	mov.l	@(TP_PEND,r9),r0	! incomplete warm lookup: do not draw/cache
+	tst	r0,r0
+	bf	rw_9
+	mov.l	rw_resok,r0		! unresolved warm lookup: do not draw/cache
+	mov.l	@r0,r0
+	tst	r0,r0
+	bt	rw_9
+	mova	rw_ab,r0		! its artwork, 38x38 (rw_art)
 	mov.l	@r0,r1
 	add	r0,r1
 	jsr	@r1
 	nop
+	mov.l	rw_artid,r0		! transient JPU-busy artwork (-1): do not cache permanently coverless warm entry
+	mov.l	@(4,r0),r0
+	cmp/eq	#-1,r0
+	bt	rw_9
 	bsr	rw_draw
 	mov	#9,r4
 	mov	#9,r13
@@ -4367,11 +4713,16 @@ rw_wms:		.word RW_WARM
 rw_rcn:		.word RC_N
 rw_256:		.word 256
 rw_top:		.word 0xFFFF
+rw_1180:	.word 0x1180
 	.p2align 2
 rw_ui:		.long 0x0B54336C	! V3rc8w: the MAIN UI state, +0 screen class
 rw_medp:	.long MED
 rw_el:		.long 0x0B568C9C + 0x78	! the heartbeat block's elapsed word (GUI DECK +0x78)
 rw_ab:		.long rw_art - rw_ab
+rw_smb:		.long set_medium - rw_smb
+rw_tpb:		.long tp_resolve - rw_tpb
+rw_artid:	.long RAMB+0x10090
+rw_resok:	.long RAMB+0x100D8
 
 ! ---------------------------------------------------------------------------
 ! The row cache (rowwave): the finished cell (0x1180 B) and right-hand text
@@ -4440,14 +4791,32 @@ rc_scr:
 	rts
 	add	r1,r0
 
-! rc_cpy: r6 words from r4 to r5 (both advanced). Clobbers r0.
+! rc_cpy: r6 words from r4 to r5 (both advanced). Clobbers r0, r6.
 rc_cpy:
+	mov	#4,r0
+	cmp/hs	r0,r6
+	bf	2f
+1:	mov.l	@r4+,r0
+	mov.l	r0,@r5
 	mov.l	@r4+,r0
+	mov.l	r0,@(4,r5)
+	mov.l	@r4+,r0
+	mov.l	r0,@(8,r5)
+	mov.l	@r4+,r0
+	mov.l	r0,@(12,r5)
+	add	#16,r5
+	add	#-4,r6
+	mov	#4,r0
+	cmp/hs	r0,r6
+	bt	1b
+2:	tst	r6,r6
+	bt	3f
+4:	mov.l	@r4+,r0
 	mov.l	r0,@r5
 	dt	r6
-	bf/s	rc_cpy
+	bf/s	4b
 	add	#4,r5
-	rts
+3:	rts
 	nop
 
 ! rc_put: row n (r13) was just drawn for track r10 and latched: keep its cell
@@ -4457,32 +4826,65 @@ rc_cpy:
 ! lookup that was still waiting for the index (TP_PEND) is not kept. An
 ! artwork that did not decode is kept as drawn (as before).
 rc_put:
-	mov	#TP_RWC,r0
-	mov.l	@(r0,r9),r0
-	tst	r0,r0
-	bf	1f
-	mov.l	@(TP_PEND,r9),r0
+	mov.l	@(TP_PEND,r9),r0	! NEVER cache any lookup that hit a transient pending/short-read state
 	tst	r0,r0
 	bf	9f
-1:	sts.l	pr,@-r15
-	bsr	rc_rowp
+	sts.l	pr,@-r15
+	mov.l	r14,@-r15
+	mov	r13,r0			! for visible rows (1..8), verify want[n] == r10 AND T_REQ[n] == snap
+	cmp/eq	#9,r0
+	bt	2f
+	bsr	rv_chkreq
 	nop
-	bsr	rc_slot
+	bf	8f
+2:	bsr	rc_slot
 	nop
 	tst	r0,r0
 	bt	8f
-	mov.l	r10,@r0			! id, medium
-	mov.l	r1,@(4,r0)
-	mov	r5,r4
+	mov	r0,r14			! r14 = cache slot
+	mov.l	r1,@-r15		! save medium key
+	bsr	rc_rowp			! r7 = text ptr
+	nop
+	bsr	rc_scr			! r5 = private rc_scr cell (UI never clears rc_scr!)
+	nop
 	mov	r0,r5
+	mov.w	rc_hm,r0		! verify both 0xC138 magics on private rc_scr
+	mov.w	@(r0,r5),r0
+	extu.w	r0,r0
+	mov.w	rc_mag,r1
+	extu.w	r1,r1
+	cmp/eq	r1,r0
+	bf	7f
+	mov.w	rc_tm,r0
+	mov.w	@(r0,r5),r0
+	extu.w	r0,r0
+	cmp/eq	r1,r0
+	bf	7f
+	mov	#0,r0			! mark slot invalid while copying
+	mov.l	r0,@r14
+	mov	r5,r4
+	mov	r14,r5
 	add	#16,r5
 	mov.w	rc_cellw,r6
-	bsr	rc_cpy
+	bsr	rc_cpy			! cell (private rc_scr -> slot+16)
 	nop
-	mov	r7,r4			! the text right after the cell
+	mov	r7,r4			! text right after the cell
 	bsr	rc_cpy
 	mov	#24,r6
-8:	lds.l	@r15+,pr
+	mov	r13,r0			! re-verify T_REQ[n] after text copy (visible rows 1..8)
+	cmp/eq	#9,r0
+	bt	3f
+	bsr	rv_chkreq
+	nop
+	bf	7f			! UI reassigned row n mid-copy -> leave slot invalid (@r14 == 0)
+3:	mov.l	@r15+,r1		! publish medium key + track id LAST
+	mov.l	r1,@(4,r14)
+	mov.l	r10,@r14
+	bra	8f
+	nop
+7:	add	#4,r15			! pop unused medium key
+8:	mov.l	@r15+,r14
+	lds.l	@r15+,pr
 9:	rts
 	nop
 
@@ -4511,13 +4913,13 @@ rc_alloc:
 	mov	#TP_CACHE,r0
 	mov.l	r1,@(r0,r9)
 	lds.l	@r15+,pr
-! rc_flush: every entry empty. Clobbers r0-r3.
+! rc_flush: every entry empty + clear visible done[1..8] if table initialized. Clobbers r0-r3.
 rc_flush:
 	mov	#TP_CACHE,r0
 	mov.l	@(r0,r9),r1
 	mov	#1,r0
 	cmp/hi	r0,r1
-	bf	9f
+	bf	2f
 	mov.w	rc_n,r2
 	mov.w	rc_e,r3
 	mov	#0,r0
@@ -4525,6 +4927,18 @@ rc_flush:
 	dt	r2
 	bf/s	1b
 	add	r3,r1
+2:	mov.l	rc_tab,r1
+	mov.l	@r1,r0
+	mov.l	rc_rwm,r2
+	cmp/eq	r2,r0
+	bf	9f
+	add	#0x38,r1
+	mov	#8,r2
+	mov	#0,r0
+3:	mov.l	r0,@r1
+	dt	r2
+	bf/s	3b
+	add	#4,r1
 9:	rts
 	nop
 ! rw_isblue: T = 1 when modsmenu's WAVEFORM COLOR is BLUE. Clobbers r0, r1.
@@ -4584,8 +4998,13 @@ rc_n:		.word RC_N
 rc_e:		.word RC_E
 rc_cell:	.word 0x1180
 rc_cellw:	.word 0x1180 / 4
+rc_hm:		.word 2888
+rc_tm:		.word 3704
+rc_mag:		.word 0xC138
 	.p2align 2
 rc_med:		.long MED
+rc_tab:		.long RAMB+0x10000
+rc_rwm:		.long 0x52575633
 rc_ramb:	.long RAMB
 rc_text:	.long RAMB+0x10100
 rc_size:	.long RC_N * RC_E
@@ -4771,7 +5190,14 @@ ix_build:
 	cmp/pz	r0
 	bf	ix_ret
 	mov.l	r1,@(TP_XRETRY,r9)	! (this batch's start)
-	mov	#2,r10			! r10 = pages this pass
+	mov.l	ix_med2,r1		! local media (C:/B:): 4 pages/batch; LINK/NFS: keep 2 pages/batch
+	mov.l	@(4,r1),r0
+	mov	#2,r10
+	cmp/eq	#'C',r0
+	bt	1f
+	cmp/eq	#'B',r0
+	bf	ix_pg
+1:	mov	#4,r10			! r10 = pages this pass
 ix_pg:	mov	#TP_PDB,r0
 	mov.l	@(r0,r9),r4
 	mov	#TP_XP,r0
@@ -4888,14 +5314,21 @@ ix_next:
 	mov.l	r2,@(r0,r9)
 	dt	r10
 	bf	ix_pg
-	mov.l	@(D_TICK,r8),r1		! next batch: now + (now - start)
+	mov.l	@(D_TICK,r8),r1		! next batch: now + dt (dt/2 on local C:/B:, full dt on LINK/NFS)
 	mov.l	@r1,r1
 	mov.l	@(TP_XRETRY,r9),r2
-	mov	r1,r0
-	add	r0,r0
-	sub	r2,r0
+	mov	r1,r3
+	sub	r2,r3			! r3 = dt
+	mov.l	ix_med2,r2
+	mov.l	@(4,r2),r0
+	cmp/eq	#'C',r0
+	bt	1f
+	cmp/eq	#'B',r0
+	bf	2f
+1:	shlr	r3			! local media: half rest
+2:	add	r1,r3
 	bra	ix_ret
-	mov.l	r0,@(TP_XRETRY,r9)
+	mov.l	r3,@(TP_XRETRY,r9)
 ix_done:
 	mov	#2,r2
 	bra	ix_set
@@ -4903,6 +5336,7 @@ ix_done:
 ix_1fff:	.word 0x1fff
 	.p2align 2
 ix_ffff:	.long 0xFFFF
+ix_med2:	.long MED
 
 ! rw_draw: r4 = row n (1-8). Draws the row's waveform into its 112x20
 ! RGB565 buffer (stride 224; the GUI's rowcell poke gives the cell that
@@ -4951,28 +5385,28 @@ rw_draw:
 	mov.l	r0,@(8,r15)
 	mov.l	rd_artok,r0
 	mov.l	@r0,r0
-	tst	r0,r0
-	bt	1f
-	mov	#TP_JBUF,r0		! copy 38x38 = 1444 u16s from TP_JBUF + 0x1C000 into r11[0..2887]
+	cmp/eq	#1,r0			! only ra_ok == 1 has valid decoded artwork (-1 = transient JPU busy)
+	bf	1f
+	mov	#TP_JBUF,r0		! copy 38x38 = 722 longs from TP_JBUF + 0x1C000 into r11[0..2887]
 	mov.l	@(r0,r9),r1
 	mov.l	rd_jout,r0
 	add	r0,r1
 	mov	r11,r2
-	mov.w	rd_artn,r3
-3:	mov.w	@r1+,r0
-	mov.w	r0,@r2
+	mov.w	rd_artl,r3
+3:	mov.l	@r1+,r0
+	mov.l	r0,@r2
 	dt	r3
 	bf/s	3b
-	add	#2,r2
+	add	#4,r2
 	bra	4f
 	mov	#1,r4			! flags = 1 (has_art)
-1:	mov	r11,r2			! no art: clear 2888 bytes (1444 u16s)
-	mov.w	rd_artn,r3
+1:	mov	r11,r2			! no art: clear 2888 bytes (722 longs)
+	mov.w	rd_artl,r3
 	mov	#0,r0
-3:	mov.w	r0,@r2
+3:	mov.l	r0,@r2
 	dt	r3
 	bf/s	3b
-	add	#2,r2
+	add	#4,r2
 	mov	#0,r4			! flags = 0
 4:	mov	#0,r0			! header at r11 + 2888 (magic published at end of rw_draw)
 	mov.w	r0,@r2
@@ -4998,7 +5432,7 @@ rd_col:	mov	#TP_RWC,r0
 rd_1180m:	.word 0x1180
 rd_k12am:	.word 14288
 rd_k4am:	.word 4763
-rd_artn:	.word 1444		! 38 * 38 pixels
+rd_artl:	.word 722		! 38 * 38 / 2 longs (2888 bytes)
 rd_hm0:		.word 2888		! header magic offset (u16[1444])
 rd_tm0:		.word 3704		! trailer magic offset (u16[1852])
 	.p2align 2
@@ -5062,53 +5496,48 @@ rd_c1:
 	cmp/hi	r1,r0
 	bf	5f
 	mov	r1,r0
-5:	mov.l	r0,@-r15		! (half)
-	mov.b	@(3,r14),r0		! colour: each band / peak, to 5-6-5
+5:	mov	r0,r2			! r2 = half
+	mova	rd_rtbl,r0		! exact RGB reciprocal tables (0 mismatches across 1..255)
+	mov.l	@r0,r6
+	add	r0,r6			! r6 = &rd_r31[0]
+	mov	r10,r1
+	shll2	r1			! r1 = peak * 4
+	mov	r1,r0
+	mov.l	@(r0,r6),r5		! r5 = rd_r31[peak]
+	mov.b	@(3,r14),r0		! R
 	extu.b	r0,r4
-	mov	#31,r1
-	mulu.w	r1,r4
-	sts	macl,r4
-	mova	rd_udiv,r0
-	mov.l	@r0,r1
-	add	r0,r1
-	jsr	@r1
-	mov	r10,r5
-	mov	r0,r7
+	mul.l	r5,r4
+	sts	macl,r7
+	shlr16	r7
 	shll8	r7
 	shll2	r7
-	shll	r7			! r << 11
-	mov.b	@(4,r14),r0
+	shll	r7			! R << 11
+	mov.b	@(5,r14),r0		! B
 	extu.b	r0,r4
-	mov	#63,r1
-	mulu.w	r1,r4
+	mul.l	r5,r4
 	sts	macl,r4
-	mova	rd_udiv,r0
-	mov.l	@r0,r1
-	add	r0,r1
-	jsr	@r1
-	mov	r10,r5
-	shll2	r0
-	shll2	r0
-	shll	r0			! g << 5
-	or	r0,r7
-	mov.b	@(5,r14),r0
+	shlr16	r4
+	or	r4,r7			! | B
+	mov.w	rd_1024,r4
+	add	r4,r6			! r6 = &rd_r63[0]
+	mov	r1,r0
+	mov.l	@(r0,r6),r5		! r5 = rd_r63[peak]
+	mov.b	@(4,r14),r0		! G
 	extu.b	r0,r4
-	mov	#31,r1
-	mulu.w	r1,r4
+	mul.l	r5,r4
 	sts	macl,r4
-	mova	rd_udiv,r0
-	mov.l	@r0,r1
-	add	r0,r1
-	jsr	@r1
-	mov	r10,r5
-	or	r0,r7
+	shlr16	r4
+	shll2	r4
+	shll2	r4
+	shll	r4			! G << 5
+	or	r4,r7
 	mov	r7,r3			! r3 = colour
-	mov.l	@r15+,r2		! r2 = half
 	bra	rd_paint
 	nop
 	.p2align 1
+rd_1024:	.word 1024
 	.p2align 2
-rd_udiv:	.long udiv - rd_udiv	! (out of bsr range: pc-relative)
+rd_rtbl:	.long rd_r31 - rd_rtbl
 rd_zero:
 	mov	#0,r2
 	mov	#0,r3
@@ -5203,13 +5632,11 @@ rd_next:	add	#1,r13
 	bt	9f
 	bra	rd_col
 	nop
-9:	mov.w	rd_mag2,r0		! publish header + trailer magic ONLY after art + all 86 cols are written
-	mov.w	rd_hm,r1
-	add	r11,r1
-	mov.w	r0,@r1			! u16[1444] = 0xC138
-	mov.w	rd_tm,r1
-	add	r11,r1
-	mov.w	r0,@r1			! u16[1852] = 0xC138
+9:	mova	rd_stp,r0		! publish fresh gen + dual 0xC138 magic ONLY after art + all 86 cols finish
+	mov.l	@r0,r1
+	add	r0,r1
+	jsr	@r1
+	nop
 	add	#16,r15
 	mov.l	@r15+,r14
 	mov.l	@r15+,r13
@@ -5225,10 +5652,8 @@ rd_330:		.word 660		! 20 / 31 * 1024
 rd_k1:		.word 0x2000		! RGB wave kind
 rd_hfl:		.word 2890		! flags offset (u16[1445])
 rd_wof:		.word 3360		! wave offset (u16[1680])
-rd_mag2:	.word 0xC138		! packed 38x38 art + 86-col wave magic
-rd_hm:		.word 2888		! header magic offset (u16[1444])
-rd_tm:		.word 3704		! trailer magic offset (u16[1852])
 	.p2align 2
+rd_stp:		.long rw_stamp - rd_stp
 rd_buf:		.long RAMB+0x0	! the rows' 112x20 buffers (0x1180 each)
 rd_artok:	.long RAMB+0x10094	! rw_art: the row's artwork decoded
 rd_jout:	.long 0x1C000		! the 20x20 out in TP_JBUF
@@ -5357,10 +5782,22 @@ rw_meta:
 	sts.l	pr,@-r15
 	mov	r14,r1			! the artwork id (+0x1C), for rw_art
 	add	#0x1c,r1
-	bsr	tr_rd32
+	mova	rm_rd32,r0
+	mov.l	@r0,r2
+	add	r0,r2
+	jsr	@r2
 	nop
 	mov.l	rm_artid,r1
 	mov.l	r0,@r1
+	mov.l	rm_resok,r1		! mark row lookup as resolved (TP_RESOK = 1)
+	mov	#1,r0
+	mov.l	r0,@r1
+	bra	rm_n0
+	nop
+	.p2align 2
+rm_rd32:	.long tr_rd32 - rm_rd32
+rm_resok:	.long RAMB+0x100D8
+rm_n0:
 	mov	#TP_RWN,r0
 	mov.l	@(r0,r9),r0
 	cmp/eq	#9,r0			! V3rc2: row 9 = the warm-up scratch (its text after the cell)
@@ -5833,7 +6270,20 @@ rw_art:
 	extu.w	r1,r1
 	cmp/eq	r1,r0
 	bt	ra_ret
-	mov	#TP_JBUF,r0		! the buffers, once
+	mov.l	ra_jst,r1		! check timed-out JPU latch BEFORE reading into TP_JBUF!
+	mov.l	@(8,r1),r0
+	cmp/eq	#1,r0
+	bf	0f
+	mov.l	@r1,r0
+	tst	r0,r0
+	bf	01f
+	mov.l	ra_ok,r1		! JPU still owns previous TP_JBUF: signal transient -1, leave TP_JBUF intact
+	mov	#-1,r0
+	bra	ra_ret
+	mov.l	r0,@r1
+01:	mov	#0,r0			! late JPU answer landed: clear latch and proceed
+	mov.l	r0,@(8,r1)
+0:	mov	#TP_JBUF,r0		! the buffers, once
 	mov.l	@(r0,r9),r12
 	tst	r12,r12
 	bf	1f
@@ -5909,7 +6359,13 @@ rw_art:
 	nop
 	tst	r0,r0
 	bt	ra_hw
-	mov.l	ra_len,r1
+	cmp/eq	#-2,r0			! JPU still owns TP_JBUF (timed-out): do NOT run tadec_jpeg, signal transient -1
+	bf	1f
+	mov.l	ra_ok,r1
+	mov	#-1,r0
+	bra	ra_ret
+	mov.l	r0,@r1
+1:	mov.l	ra_len,r1
 	mov.l	@r1,r5
 	mov	r12,r4			! tadec_jpeg(file, len, out, arena): not decodable by the JPU
 	mov.l	ra_jout,r6
@@ -5935,6 +6391,7 @@ ra_16k:		.word 0x4000
 ra_id:		.long RAMB+0x10090	! the row's artwork id (rw_meta)
 ra_med:		.long MED
 ra_ok:		.long RAMB+0x10094
+ra_jst:		.long RAMB+0x10098	! ja_req state (+0 done, +8 latch)
 ra_blob:	.long TADEC	! tadec
 ra_entry:	.long TADEC+0x14	! tadec_jpeg
 ra_malloc:	.long 0x08344A9C
@@ -6081,7 +6538,7 @@ ja_req:
 	bf	0f
 	mov.l	@r10,r0			! V4n24: latched = the timed-out request is still out; its late answer
 	tst	r0,r0			! (done != 0) re-opens the JPU path (was: off for the rest of the boot,
-	bt	ja_fail			! so the loaded track's big artwork never came back after one slow decode)
+	bt	ja_busy			! so the loaded track's big artwork never came back after one slow decode)
 	mov	#0,r0
 	mov.l	r0,@(8,r10)
 0:	mov.l	ja_ctx,r1
@@ -6136,7 +6593,18 @@ ja_req:
 	and	r2,r3
 	jsr	@r1
 	lds	r3,fpscr
-	mov.w	ja_tmo,r11
+	cmp/pz	r0			! mailbox rejected (< 0): free msg and fall back without latching
+	bt	01f
+	mov	r11,r4
+	mov.l	ja_freef,r1
+	mov.l	@r8,r2
+	sts	fpscr,r3
+	and	r2,r3
+	jsr	@r1
+	lds	r3,fpscr
+	bra	ja_fail
+	nop
+01:	mov.w	ja_tmo,r11
 1:	mov	#1,r4
 	fw	D_DLY
 	mov.l	@r10,r0
@@ -6146,17 +6614,25 @@ ja_req:
 	bf	1b
 	mov	#1,r0			! no answer in 700 ms: latch (a late done is ignored by the seq check)
 	mov.l	r0,@(8,r10)
-	bra	ja_fail
+	bra	ja_busy
 	nop
 2:	mov.l	@(4,r10),r1		! done == seq? (-1: the JPU refused the image)
 	cmp/eq	r1,r0
 	bf	ja_fail
+	mov.l	ja_nobox,r1		! ar_load only uses the 109x117 big image: skip ja_box when set
+	mov.l	@r1,r0
+	cmp/eq	#1,r0
+	bt	3f
 	bsr	ja_box
 	nop
-	mov.l	ja_jok,r1		! G2: the big image is in the buffer (ar_load copies it)
+3:	mov.l	ja_jok,r1		! G2: the big image is in the buffer (ar_load copies it)
 	mov	#1,r0
 	mov.l	r0,@r1
 	mov	#0,r0
+	bra	ja_ret
+	nop
+ja_busy:
+	mov	#-2,r0			! JPU still owns TP_JBUF+0x4000: caller must NOT run tadec_jpeg
 	bra	ja_ret
 	nop
 ja_fail:
@@ -6179,21 +6655,22 @@ ja_lenp:	.long	RAMB+0x100A4
 ja_ctx:		.long	0x157F8040
 ja_snd:		.long	0x08516E08
 ja_malloc:	.long	0x08344A9C
+ja_freef:	.long	0x08344B42
 ja_type:	.long	0x0000A27A
 ja_jok:		.long	RAMB+0x100A8	! G2: 1 = ja_req left a big image
+ja_nobox:	.long	RAMB+0x100AC	! 1 = skip ja_box (ar_load only needs big)
 
-! ja_box: the 109 x 117 RGB565 big image (stride 0xE0, behind the 16-aligned small one) -> 20x20 box average at
-! +0x1C000 of the buffer (r12). Cell (ox, oy) takes columns [ox*109/20, (ox+1)*109/20) and rows [oy*117/20, ..):
-! 5 or 6 each, so 25, 30 or 36 pixels. Keeps r8-r14 (r12 in).
+! ja_box: the 109 x 117 RGB565 big image (stride 0xE0, behind the 16-aligned small one) -> 38x38 box average at
+! +0x1C000 of the buffer (r12), using precomputed 39-byte boundary tables (zero bx_sc calls). Keeps r8-r14 (r12 in).
 ja_box:
-	sts.l	pr,@-r15		! (bx_sc is called with bsr)
+	sts.l	pr,@-r15
 	mov.l	r8,@-r15
 	mov.l	r9,@-r15
 	mov.l	r10,@-r15
 	mov.l	r11,@-r15
 	mov.l	r13,@-r15
 	mov.l	r14,@-r15
-	add	#-4,r15			! @0 pixel count
+	add	#-12,r15		! @0 pixel count, @4 y0, @8 rows
 	mov.w	bx_so,r0		! r11 = big
 	mov	r12,r11
 	add	r0,r11
@@ -6208,29 +6685,27 @@ ja_box:
 	mov	r12,r13
 	add	r0,r13
 	mov	#0,r14			! oy
-bx_y:	mov	#0,r10			! ox
-bx_x:	mov	#117,r2			! y0 (r5), rows (r6)
-	mov	r14,r1
-	bsr	bx_sc
-	nop
-	mov	r0,r5
-	mov	r14,r1
-	add	#1,r1
-	bsr	bx_sc
-	nop
-	sub	r5,r0
-	mov	r0,r6			! rows
-	mov	#109,r2			! x0 (r7), width (r8)
-	mov	r10,r1
-	bsr	bx_sc
-	nop
-	mov	r0,r7
-	mov	r10,r1
-	add	#1,r1
-	bsr	bx_sc
-	nop
-	sub	r7,r0
-	mov	r0,r8			! width
+bx_y:	mova	bx_ty,r0		! hoist y0 and rows out of inner ox loop
+	mov	r0,r1
+	add	r14,r1
+	mov.b	@r1,r5
+	extu.b	r5,r5
+	mov.b	@(1,r1),r0
+	extu.b	r0,r6
+	sub	r5,r6
+	mov.l	r5,@(4,r15)		! y0
+	mov.l	r6,@(8,r15)		! rows
+	mov	#0,r10			! ox
+bx_x:	mova	bx_tx,r0
+	mov	r0,r1
+	add	r10,r1
+	mov.b	@r1,r7
+	extu.b	r7,r7			! x0
+	mov.b	@(1,r1),r0
+	extu.b	r0,r8
+	sub	r7,r8			! width
+	mov.l	@(4,r15),r5		! y0
+	mov.l	@(8,r15),r6		! rows
 	mulu.w	r8,r6
 	sts	macl,r0
 	mov.l	r0,@r15			! count
@@ -6303,7 +6778,7 @@ bx_c:	mov.w	@r5+,r0
 	add	#1,r14
 	cmp/hs	r0,r14
 	bf	bx_y
-	add	#4,r15
+	add	#12,r15
 	mov.l	@r15+,r14
 	mov.l	@r15+,r13
 	mov.l	@r15+,r11
@@ -6313,25 +6788,19 @@ bx_c:	mov.w	@r5+,r0
 	lds.l	@r15+,pr
 	rts
 	nop
-! bx_sc: r0 = (r1 * r2) / 38 (r1 <= 38, r2 <= 117: 1725 / 65536 is 100% exact). Clobbers r1, r0.
-bx_sc:
-	mulu.w	r2,r1
-	sts	macl,r1
-	mov.w	bx_k1725,r0
-	mulu.w	r0,r1
-	sts	macl,r0
-	rts
-	shlr16	r0
 	.p2align 1
 bx_so:		.word	0x4000
 bx_bo:		.word	0x1180
 bx_out:		.word	0x1C000 >> 4		! (<< 4)
 bx_224:		.word	0xE0
-bx_k1725:	.word	1725
 bx_k10923:	.word	10923
 bx_k8193:	.word	8193
 bx_k7282:	.word	7282
 bx_k5462:	.word	5462
+	.p2align 2
+bx_tx:	.byte	0, 2, 5, 8, 11, 14, 17, 20, 22, 25, 28, 31, 34, 37, 40, 43, 45, 48, 51, 54, 57, 60, 63, 65, 68, 71, 74, 77, 80, 83, 86, 88, 91, 94, 97, 100, 103, 106, 109
+	.p2align 2
+bx_ty:	.byte	0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 40, 43, 46, 49, 52, 55, 58, 61, 64, 67, 70, 73, 76, 80, 83, 86, 89, 92, 95, 98, 101, 104, 107, 110, 113, 117
 	.p2align 2
 
 ! keys_build: once, the key names: export.pdb's key table (type 5: +0 id,
@@ -6561,6 +7030,9 @@ tr_pwv4:
 	mov.l	r1,@(r0,r9)
 2:	bsr	tr_pwv6
 	nop
+	mov.l	@(TP_PEND,r9),r0	! transient short .2EX read -> abort without degrading to PWV4
+	tst	r0,r0
+	bf	t6_ok
 	mov	#TP_RWC,r0
 	mov.l	@(r0,r9),r0
 	cmp/eq	#2,r0
@@ -6571,11 +7043,20 @@ t6_no:	mov	#TP_RWC,r0
 	ld	r4,D_BUF
 	mov.w	t4_bap,r0
 	add	r0,r4
-	mov	r4,r1			! "...ANLZ0000.DAT" -> ".EXT"
+	mov	r4,r1			! "...ANLZ0000.DAT" -> ".EXT" (guard short/empty path)
 1:	mov.w	@r1+,r0
 	tst	r0,r0
 	bf	1b
-	add	#-8,r1			! r1 = the 'D'
+	mov	r1,r0
+	sub	r4,r0
+	mov	#14,r2
+	cmp/hs	r2,r0
+	bf	9f
+	add	#-10,r1			! r1 -> '.' before 3-char ext + NUL
+	mov.w	@r1,r0
+	cmp/eq	#'.',r0
+	bf	9f
+	add	#2,r1			! r1 = the 'D'
 	mov	#'E',r0
 	mov.w	r0,@r1
 	mov	#'X',r0
@@ -6597,10 +7078,19 @@ t6_no:	mov	#TP_RWC,r0
 	mov	#12,r6
 	mov.l	@(TP_FH,r9),r7
 	fw	D_FREAD
-	mov	#12,r1			! a short read: no tag (fread clobbers r6)
+	mov	#12,r1			! a short read (1..11 B): transient failure; 0 B = clean EOF (no tag)
 	cmp/eq	r1,r0
+	bt	11f
+	tst	r0,r0
+	bt	8f
+	mov	#TP_RW,r0		! partial tag header on browse row -> TP_PEND = 2 (do not cache blank)
+	mov.l	@(r0,r9),r0
+	cmp/pl	r0
 	bf	8f
-	mov.l	@(4,r11),r1		! big-endian header length
+	mov	#2,r0
+	bra	8f
+	mov.l	r0,@(TP_PEND,r9)
+11:	mov.l	@(4,r11),r1		! big-endian header length
 	swap.b	r1,r1
 	swap.w	r1,r1
 	swap.b	r1,r1
@@ -6637,8 +7127,15 @@ t6_no:	mov	#TP_RWC,r0
 	fw	D_FREAD
 	mov.w	t4_7200,r1
 	cmp/eq	r1,r0
+	bt	41f
+	mov	#TP_RW,r0		! short PWV4 payload on browse row -> TP_PEND = 2 (transient I/O failure)
+	mov.l	@(r0,r9),r0
+	cmp/pl	r0
 	bf	8f
-	mov	#TP_RWC,r0
+	mov	#2,r0
+	bra	8f
+	mov.l	r0,@(TP_PEND,r9)
+41:	mov	#TP_RWC,r0
 	mov	#1,r1
 	mov.l	r1,@(r0,r9)
 8:	mov.l	@(TP_FH,r9),r4
@@ -6664,11 +7161,20 @@ tr_pwv6:
 	ld	r4,D_BUF
 	mov.w	t6_bap,r0
 	add	r0,r4
-	mov	r4,r1			! "...ANLZ0000.DAT" -> ".EXT"
+	mov	r4,r1			! "...ANLZ0000.DAT" -> ".2EX" (guard short/empty path)
 1:	mov.w	@r1+,r0
 	tst	r0,r0
 	bf	1b
-	add	#-8,r1			! r1 = the 'D'
+	mov	r1,r0
+	sub	r4,r0
+	mov	#14,r2
+	cmp/hs	r2,r0
+	bf	9f
+	add	#-10,r1			! r1 -> '.' before 3-char ext + NUL
+	mov.w	@r1,r0
+	cmp/eq	#'.',r0
+	bf	9f
+	add	#2,r1			! r1 = the 'D'
 	mov	#'2',r0
 	mov.w	r0,@r1
 	mov	#'E',r0
@@ -6690,10 +7196,19 @@ tr_pwv6:
 	mov	#12,r6
 	mov.l	@(TP_FH,r9),r7
 	fw	D_FREAD
-	mov	#12,r1			! a short read: no tag (fread clobbers r6)
+	mov	#12,r1			! a short read (1..11 B): transient failure; 0 B = clean EOF (no tag)
 	cmp/eq	r1,r0
+	bt	11f
+	tst	r0,r0
+	bt	8f
+	mov	#TP_RW,r0		! partial tag header on browse row -> TP_PEND = 2 (do not cache blank)
+	mov.l	@(r0,r9),r0
+	cmp/pl	r0
 	bf	8f
-	mov.l	@(4,r11),r1		! big-endian header length
+	mov	#2,r0
+	bra	8f
+	mov.l	r0,@(TP_PEND,r9)
+11:	mov.l	@(4,r11),r1		! big-endian header length
 	swap.b	r1,r1
 	swap.w	r1,r1
 	swap.b	r1,r1
@@ -6730,8 +7245,15 @@ tr_pwv6:
 	fw	D_FREAD
 	mov.w	t6_3600,r1
 	cmp/eq	r1,r0
+	bt	41f
+	mov	#TP_RW,r0		! short PWV6 payload on browse row -> TP_PEND = 2 (transient I/O failure)
+	mov.l	@(r0,r9),r0
+	cmp/pl	r0
 	bf	8f
-	mov	#TP_RWC,r0
+	mov	#2,r0
+	bra	8f
+	mov.l	r0,@(TP_PEND,r9)
+41:	mov	#TP_RWC,r0
 	mov	#2,r1
 	mov.l	r1,@(r0,r9)
 8:	mov.l	@(TP_FH,r9),r4
@@ -6999,8 +7521,13 @@ ar_load:
 	mov.l	ja_jokw,r1
 	mov	#0,r0
 	mov.l	r0,@r1
+	mov	#1,r0			! skip ja_box during ar_load (we only need the 109x117 big image)
+	mov.l	r0,@(4,r1)		! RAMB+0x100AC = ja_nobox
 	bsr	rw_art
 	nop
+	mov.l	ja_jokw,r1
+	mov	#0,r0
+	mov.l	r0,@(4,r1)		! clear ja_nobox
 	mov	#TP_JBUF,r0
 	mov.l	@(r0,r9),r12
 	tst	r12,r12
@@ -7035,10 +7562,10 @@ ar_load:
 8:	bra	9f
 	mov	#0,r0
 ap_soft:
-	mov.l	ap_rok,r1		! the software 20x20 there?
+	mov.l	ap_rok,r1		! the software 38x38 there? (only ra_ok == 1; -1 = JPU busy)
 	mov.l	@r1,r0
-	tst	r0,r0
-	bt	7f
+	cmp/eq	#1,r0
+	bf	7f
 	mov.l	ap_ctlw,r1		! once a track
 	mov.l	@(AR_STATE,r1),r0
 	mov.w	ap_b8,r2
@@ -7117,11 +7644,24 @@ tr_pco2:
 	ld	r4,D_BUF
 	mov.w	c4_bap,r0
 	add	r0,r4
-	mov	r4,r1
+	mov	r4,r1			! guard short/empty ANLZ path before ".DAT" -> ".EXT"
 1:	mov.w	@r1+,r0
 	tst	r0,r0
 	bf	1b
-	add	#-8,r1
+	mov	r1,r0
+	sub	r4,r0
+	mov	#14,r2
+	cmp/hs	r2,r0
+	bt	11f
+	bra	c4_ret
+	nop
+11:	add	#-10,r1
+	mov.w	@r1,r0
+	cmp/eq	#'.',r0
+	bt	12f
+	bra	c4_ret
+	nop
+12:	add	#2,r1
 	mov	#'E',r0
 	mov.w	r0,@r1
 	mov	#'X',r0
@@ -7340,7 +7880,7 @@ rc_x:	mova	rq_mk,r0
 	jmp	@r1			! rv_mkey
 	nop
 	.p2align 2
-rq_1s:		.word 1000
+rq_1s:		.word 100
 	.p2align 2
 rq_boot:	.long 0x0A35DF3C
 rq_ctl:		.long RAMB+0x15010
@@ -7549,13 +8089,27 @@ tr_w8n:
 	add	r0,r14			! r14 = wn_walk's results (the row is done with)
 	mov	#0,r10			! r10 = the PWV5 record
 	mov	#0,r12			! r12 = the grid block
-	ld	r1,D_BUF		! .DAT -> .EXT (B_APATH's last three characters)
+	ld	r4,D_BUF		! .DAT -> .EXT (B_APATH's last three characters; guard short/empty path)
 	mov.l	wn_bap,r0
-	add	r0,r1
+	add	r0,r4
+	mov	r4,r1
 1:	mov.w	@r1+,r0
 	tst	r0,r0
 	bf	1b
-	add	#-8,r1
+	mov	r1,r0
+	sub	r4,r0
+	mov	#14,r2
+	cmp/hs	r2,r0
+	bt	11f
+	bra	wn_out
+	nop
+11:	add	#-10,r1
+	mov.w	@r1,r0
+	cmp/eq	#'.',r0
+	bt	12f
+	bra	wn_out
+	nop
+12:	add	#2,r1
 	mov	#'E',r0
 	mov.w	r0,@r1
 	mov	#'X',r0
@@ -7948,3 +8502,211 @@ d_due:	.long	0			! D_DUE
 	.long	0			! D_CLAIM
 	.long	0			! D_EDGE
 	.long	0			! D_PWAS
+
+! ---------------------------------------------------------------------------
+! Cell publication helpers & exact RGB reciprocal tables (at end of blob so
+! existing bsr displacements inside main_touchaudio.s stay unaffected).
+! ---------------------------------------------------------------------------
+	.p2align 2
+! rw_stamp: r11 = cell base. Bumps 16-bit non-zero generation at RAMB+0x1008C,
+! writes gen to u16[1446] (+2892) & u16[1853] (+3706), then publishes 0xC138
+! magic to u16[1444] (+2888) and u16[1852] (+3704) LAST. Clobbers r0-r2.
+rw_stamp:
+	mov.l	rst_gen,r1
+	mov.l	@r1,r2
+	add	#1,r2
+	extu.w	r2,r2
+	tst	r2,r2
+	bf	1f
+	mov	#1,r2
+1:	mov.l	r2,@r1
+	mov.w	rst_hg,r1
+	add	r11,r1
+	mov.w	r2,@r1
+	mov.w	rst_tg,r1
+	add	r11,r1
+	mov.w	r2,@r1
+	mov.w	rst_mag,r0
+	mov.w	rst_hm,r1
+	add	r11,r1
+	mov.w	r0,@r1
+	mov.w	rst_tm,r1
+	add	r11,r1
+	rts
+	mov.w	r0,@r1
+
+! rv_hitcpy: atomic cache-hit copy from cached cell r4 -> live cell r5 and
+! text r7. Validates both 0xC138 magics in r4, invalidates r5 magics first,
+! copies art + flags + 86-col wave + text, then stamps a fresh gen + 0xC138.
+! Returns T=1 on success, T=0 if cached cell was invalid. Keeps r8-r14.
+rv_hitcpy:
+	sts.l	pr,@-r15
+	mov.l	r11,@-r15
+	mov.w	rst_hm,r0
+	mov.w	@(r0,r4),r0
+	extu.w	r0,r0
+	mov.w	rst_mag,r1
+	extu.w	r1,r1
+	cmp/eq	r1,r0
+	bf	rh_bad
+	mov.w	rst_tm,r0
+	mov.w	@(r0,r4),r0
+	extu.w	r0,r0
+	cmp/eq	r1,r0
+	bf	rh_bad
+	mov	r5,r11
+	mov	#0,r1
+	mov.w	rst_hm,r0
+	mov.w	r1,@(r0,r11)
+	mov.w	rst_tm,r0
+	mov.w	r1,@(r0,r11)
+	mov	r4,r2
+	mov	r4,r3
+	mov	r11,r5
+	mov.w	rh_180,r6
+1:	mov.l	@r3+,r0
+	mov.l	r0,@r5
+	mov.l	@r3+,r0
+	mov.l	r0,@(4,r5)
+	mov.l	@r3+,r0
+	mov.l	r0,@(8,r5)
+	mov.l	@r3+,r0
+	mov.l	r0,@(12,r5)
+	dt	r6
+	bf/s	1b
+	add	#16,r5
+	mov.l	@r3+,r0
+	mov.l	r0,@r5
+	mov.l	@r3+,r0
+	mov.l	r0,@(4,r5)
+	mov.w	rh_fl,r0
+	mov.w	@(r0,r2),r1
+	mov.w	r1,@(r0,r11)
+	mov.w	rh_wof,r0
+	mov	r2,r3
+	add	r0,r3
+	mov	r11,r5
+	add	r0,r5
+	mov	#21,r6
+2:	mov.l	@r3+,r0
+	mov.l	r0,@r5
+	mov.l	@r3+,r0
+	mov.l	r0,@(4,r5)
+	mov.l	@r3+,r0
+	mov.l	r0,@(8,r5)
+	mov.l	@r3+,r0
+	mov.l	r0,@(12,r5)
+	dt	r6
+	bf/s	2b
+	add	#16,r5
+	mov.l	@r3+,r0
+	mov.l	r0,@r5
+	mov.l	@r3+,r0
+	mov.l	r0,@(4,r5)
+	tst	r7,r7			! r7 == 0: cell-only copy (row_waves already wrote text in row slot)
+	bt	4f
+	mov.w	rh_1180,r0
+	mov	r2,r3
+	add	r0,r3
+	mov	#6,r6
+3:	mov.l	@r3+,r0
+	mov.l	r0,@r7
+	mov.l	@r3+,r0
+	mov.l	r0,@(4,r7)
+	mov.l	@r3+,r0
+	mov.l	r0,@(8,r7)
+	mov.l	@r3+,r0
+	mov.l	r0,@(12,r7)
+	dt	r6
+	bf/s	3b
+	add	#16,r7
+4:	bsr	rw_stamp
+	nop
+	sett
+	bra	rh_ret
+	nop
+rh_bad:	clrt
+rh_ret:	mov.l	@r15+,r11
+	lds.l	@r15+,pr
+	rts
+	nop
+	.p2align 1
+rst_mag:	.word	0xC138
+rst_hm:		.word	2888
+rst_hg:		.word	2892
+rst_tm:		.word	3704
+rst_tg:		.word	3706
+rh_180:		.word	180
+rh_fl:		.word	2890
+rh_wof:		.word	3360
+rh_1180:	.word	0x1180
+	.p2align 2
+rst_gen:	.long	RAMB+0x1008C
+
+	.p2align 2
+rd_r31:
+	.long	0, 2031616, 1015808, 677206, 507904, 406324, 338603, 290231
+	.long	253952, 225736, 203162, 184693, 169302, 156279, 145116, 135442
+	.long	126976, 119507, 112868, 106928, 101581, 96744, 92347, 88332
+	.long	84651, 81265, 78140, 75246, 72558, 70056, 67721, 65536
+	.long	63488, 61565, 59754, 58047, 56434, 54909, 53464, 52093
+	.long	50791, 49552, 48372, 47247, 46174, 45148, 44166, 43226
+	.long	42326, 41462, 40633, 39836, 39070, 38333, 37623, 36939
+	.long	36279, 35643, 35028, 34435, 33861, 33306, 32768, 32248
+	.long	31744, 31256, 30783, 30323, 29877, 29444, 29024, 28615
+	.long	28217, 27831, 27455, 27089, 26732, 26385, 26047, 25717
+	.long	25396, 25082, 24776, 24478, 24186, 23902, 23624, 23352
+	.long	23087, 22828, 22574, 22326, 22083, 21846, 21613, 21386
+	.long	21163, 20945, 20731, 20522, 20317, 20116, 19918, 19725
+	.long	19535, 19349, 19167, 18988, 18812, 18639, 18470, 18303
+	.long	18140, 17979, 17822, 17667, 17514, 17365, 17218, 17073
+	.long	16931, 16791, 16653, 16518, 16384, 16253, 16124, 15997
+	.long	15872, 15749, 15628, 15509, 15392, 15276, 15162, 15050
+	.long	14939, 14830, 14722, 14616, 14512, 14409, 14308, 14208
+	.long	14109, 14012, 13916, 13821, 13728, 13636, 13545, 13455
+	.long	13366, 13279, 13193, 13108, 13024, 12941, 12859, 12778
+	.long	12698, 12619, 12541, 12464, 12388, 12313, 12239, 12166
+	.long	12093, 12022, 11951, 11881, 11812, 11744, 11676, 11610
+	.long	11544, 11479, 11414, 11350, 11287, 11225, 11163, 11102
+	.long	11042, 10982, 10923, 10865, 10807, 10750, 10693, 10637
+	.long	10582, 10527, 10473, 10419, 10366, 10313, 10261, 10210
+	.long	10159, 10108, 10058, 10008, 9959, 9911, 9863, 9815
+	.long	9768, 9721, 9675, 9629, 9584, 9539, 9494, 9450
+	.long	9406, 9363, 9320, 9277, 9235, 9193, 9152, 9111
+	.long	9070, 9030, 8990, 8950, 8911, 8872, 8834, 8795
+	.long	8757, 8720, 8683, 8646, 8609, 8573, 8537, 8501
+	.long	8466, 8430, 8396, 8361, 8327, 8293, 8259, 8226
+	.long	8192, 8160, 8127, 8095, 8062, 8031, 7999, 7968
+rd_r63:
+	.long	0, 4128768, 2064384, 1376256, 1032192, 825754, 688128, 589824
+	.long	516096, 458752, 412877, 375343, 344064, 317598, 294912, 275252
+	.long	258048, 242869, 229376, 217304, 206439, 196608, 187672, 179512
+	.long	172032, 165151, 158799, 152918, 147456, 142372, 137626, 133187
+	.long	129024, 125115, 121435, 117965, 114688, 111589, 108652, 105866
+	.long	103220, 100702, 98304, 96018, 93836, 91751, 89756, 87847
+	.long	86016, 84261, 82576, 80957, 79400, 77902, 76459, 75069
+	.long	73728, 72435, 71186, 69980, 68813, 67685, 66594, 65536
+	.long	64512, 63520, 62558, 61624, 60718, 59838, 58983, 58152
+	.long	57344, 56559, 55795, 55051, 54326, 53621, 52933, 52263
+	.long	51610, 50973, 50351, 49745, 49152, 48574, 48009, 47458
+	.long	46918, 46391, 45876, 45372, 44878, 44396, 43924, 43461
+	.long	43008, 42565, 42131, 41705, 41288, 40879, 40479, 40086
+	.long	39700, 39322, 38951, 38587, 38230, 37879, 37535, 37197
+	.long	36864, 36538, 36218, 35903, 35593, 35289, 34990, 34696
+	.long	34407, 34123, 33843, 33568, 33297, 33031, 32768, 32510
+	.long	32256, 32006, 31760, 31518, 31279, 31044, 30812, 30584
+	.long	30359, 30137, 29919, 29704, 29492, 29283, 29076, 28873
+	.long	28672, 28475, 28280, 28087, 27898, 27710, 27526, 27343
+	.long	27163, 26986, 26811, 26638, 26467, 26298, 26132, 25968
+	.long	25805, 25645, 25487, 25330, 25176, 25023, 24873, 24724
+	.long	24576, 24431, 24287, 24145, 24005, 23866, 23729, 23593
+	.long	23459, 23327, 23196, 23066, 22938, 22811, 22686, 22562
+	.long	22439, 22318, 22198, 22079, 21962, 21846, 21731, 21617
+	.long	21504, 21393, 21283, 21174, 21066, 20959, 20853, 20748
+	.long	20644, 20542, 20440, 20339, 20240, 20141, 20043, 19946
+	.long	19850, 19755, 19661, 19568, 19476, 19384, 19294, 19204
+	.long	19115, 19027, 18940, 18853, 18768, 18683, 18599, 18515
+	.long	18432, 18351, 18269, 18189, 18109, 18030, 17952, 17874
+	.long	17797, 17721, 17645, 17570, 17495, 17421, 17348, 17276
+	.long	17204, 17132, 17062, 16991, 16922, 16853, 16784, 16716
+	.long	16649, 16582, 16516, 16450, 16384, 16320, 16255, 16192

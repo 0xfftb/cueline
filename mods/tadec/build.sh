@@ -20,7 +20,7 @@ XDEF=$([ "$OPT" = O2 ] || echo -DTADEC_MP3_O2)
 CC=sh4-linux-gnu-gcc
 $CC -m4 -ml -c -o crt.o crt.S
 $CC -m4 -ml -$OPT $XDEF -ffreestanding -fno-pic -fno-stack-protector -D_FORTIFY_SOURCE=0 \
-    -fno-strict-aliasing -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables \
+    -fno-strict-aliasing -fno-tree-loop-distribute-patterns -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables \
     -DARENA_KB=$ARENA_KB -c -o tadec.o tadec.c
 sh4-linux-gnu-ld -defsym TADEC_BASE=$BASE -T tadec.ld --gc-sections -o tadec.elf crt.o tadec.o "$($CC -m4 -print-libgcc-file-name)"
 sh4-linux-gnu-readelf -r tadec.elf | grep -q "Relocation section" && { echo "unexpected relocations"; exit 1; } || true

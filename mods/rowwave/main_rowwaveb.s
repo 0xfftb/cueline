@@ -26,9 +26,12 @@
 	.equ	T_WANT, 0x10		! want[n], n = 0-8 (0 unused)
 	.equ	T_DONE, 0x34		! done[n]
 	.equ	T_RETRY, 0x58		! retry[n], fila gris fix (free +0x58..+0x7B, before meta +0x100)
+	.equ	T_REQ, 0xB0		! req_gen[9] (+0xB0..+0xD3), bumped on every row reassignment
+	.equ	T_SIG, 0xDC		! row_sig[9] (+0xDC..+0xFF), UI mode + title fingerprint
 
 	.equ	T_ROWS, 0x04		! address of the list's cache row 0
 	.equ	T_CNT, 0x08		! rows in that cache
+	.equ	T_REENTER, 0x0C		! 1 = left browse; force resend on next browse entry
 
 	.text
 rowwave:
@@ -39,7 +42,16 @@ rowwave:
 	cmp/eq	#2,r0			! browse screens only
 	bt	1f
 	cmp/eq	#3,r0
-	bf	rw_ret
+	bt	1f
+	mov.l	rw_tab,r7		! left browse (Player / INFO / Utility): force resend on return
+	mov.l	@(T_MAGIC,r7),r0
+	mov.l	rw_magic,r1
+	cmp/eq	r1,r0
+	bf	rw_ex0
+	mov	#1,r0
+	mov.l	r0,@(T_REENTER,r7)
+rw_ex0:	bra	rw_ret
+	nop
 1:	mov.l	rw_tab,r7		! r7 = table
 	mov.l	@(T_MAGIC,r7),r0
 	mov.l	rw_magic,r1
@@ -48,6 +60,14 @@ rowwave:
 	mov	#0,r0			! first time: clear the table, black big
 	mov	r7,r2
 	mov	#31,r3			! 31 words: incluye retry[9] +0x58..+0x7B (fila gris fix)
+3:	mov.l	r0,@r2
+	dt	r3
+	bf/s	3b
+	add	#4,r2
+	mov	r7,r2			! clear +0xB0..+0xFF (T_REQ[0..8], snap, resok, T_SIG[0..8]) without touching +0x90..+0xAC
+	mov.w	rw_reqo2,r3
+	add	r3,r2
+	mov	#20,r3
 3:	mov.l	r0,@r2
 	dt	r3
 	bf/s	3b
@@ -62,56 +82,67 @@ rowwave:
 2:	mov.l	rw_db,r1		! the DB task's context
 	mov.l	@r1,r1
 	tst	r1,r1
-	bt	rw_ret
-	mov.l	rw_cache,r0
-	add	r0,r1			! r1 = side 0 cache: count, then rows
-	mov.l	rw_slot1,r2		! slot 1's first character (S+0x2A)
-	add	#0x2a,r2
-	mov.w	@r2,r3
-	extu.w	r3,r3
-	mov	#2,r6			! which side holds the visible list?
+	bt	rw_unk
+	mov.l	rw_slot1,r2		! slot 1's title length (S+0x28) and UTF-16 chars (S+0x2A..)
+	add	#0x28,r2
 	mov.l	rw_mode,r4		! V3rc3: on the TAG LIST only its own cache (below)
 	mov.l	@r4,r0
 	cmp/eq	#3,r0
 	bt	7f
-4:	mov.l	@r1,r0
-	tst	r0,r0
-	bt	5f
-	mov	#9,r4
-	cmp/hi	r4,r0
-	bt	5f
-	mov	r1,r4
-	add	#0x18,r4		! row 0 text (+4 +0x14)
-	mov.w	@r4,r0
-	extu.w	r0,r0
-	cmp/eq	r3,r0
-	bt	6f
-5:	mov.w	rw_acc,r0
+	mov.l	rw_cache,r0
+	add	r0,r1			! r1 = side 0 cache: count, then rows
+	bsr	rw_tmatch		! T = side 0 matches (up to 4 UTF-16 chars)
+	nop
+	movt	r6
+	mov.w	rw_acc1,r0
+	add	r0,r1			! r1 = side 1 cache
+	bsr	rw_tmatch		! T = side 1 matches
+	nop
+	movt	r3
+	tst	r6,r6
+	bt	4f
+	tst	r3,r3
+	bf	rw_unk			! ambiguous: both sides match -> do not guess
+	mov.w	rw_acc1,r0
+	sub	r0,r1			! back to side 0
+	bra	6f
+	nop
+4:	tst	r3,r3
+	bf	6f
+	bra	rw_unk
+	nop
+	.p2align 1
+rw_acc1:	.word 0xACC
+7:	mov.l	rw_tagc,r0		! V3rc3: TAG LIST (class 3) own cache (DBctx + 0x17F94)
 	add	r0,r1
+	bsr	rw_tmatch
+	nop
+	bt	6f
+rw_unk:	mov	#8,r6			! unrecognized/null list: clear stale T_WANT/T_DONE[1..8], bump T_REQ[1..8], arm T_REENTER
+	mov	r7,r4
+	add	#(T_WANT + 4),r4
+	mov	r7,r2
+	mov.w	rw_reqo2,r0
+	add	r0,r2
+	add	#4,r2
+	mov	#0,r3
+0:	mov.l	r3,@r4
+	mov.l	r3,@(0x24,r4)		! T_DONE[n] = 0 (T_DONE - T_WANT = 0x24)
+	mov.l	@r2,r0
+	add	#1,r0
+	mov.l	r0,@r2
+	add	#4,r2
 	dt	r6
-	bf	4b
-7:	mov.l	rw_mode,r1		! V3rc3: the TAG LIST (class 3) has its own row cache, DBctx + 0x17F94
-	mov.l	@r1,r0			! (same 0x114-byte rows; the two sides above hold the list left
-	cmp/eq	#3,r0			! before it, whose first title can match -> stale cells, F8)
-	bf	rw_ret
-	mov.l	rw_db,r1
-	mov.l	@r1,r1
-	mov.l	rw_tagc,r0
-	add	r0,r1
-	mov.l	@r1,r0
-	tst	r0,r0
-	bt	rw_ret
-	mov	#9,r4
-	cmp/hi	r4,r0
-	bt	rw_ret
-	mov	r1,r4
-	add	#0x18,r4
-	mov.w	@r4,r0
-	extu.w	r0,r0
-	cmp/eq	r3,r0
-	bt	6f
+	bf/s	0b
+	add	#4,r4
+	mov	#1,r0
+	mov.l	r0,@(T_REENTER,r7)
 	bra	rw_ret			! neither: not a list we know
 	nop
+	.p2align 1
+rw_bigw:	.word 0x6660 / 4
+rw_reqo2:	.word T_REQ
+	.p2align 1
 6:	mov.l	@r1,r0
 	mov.l	r0,@(T_CNT,r7)
 	add	#4,r1
@@ -119,12 +150,18 @@ rowwave:
 	mov.l	rw_slot1,r2		! r2 = S
 	mov.l	rw_ent1,r3		! r3 = ArtReq entry
 	mov	#1,r4			! r4 = n
-	mov	#0,r5			! r5 = anything changed
+	mov	#0,r5			! r5 bit0 = anything changed, bit1 = forced re-entry refresh
+	mov.l	@(T_REENTER,r7),r0
+	tst	r0,r0
+	bt	rw_row
+	mov	#0,r0
+	mov.l	r0,@(T_REENTER,r7)
+	mov	#2,r5
 rw_row:
 	mov.l	rw_tab,r7
 	mov	r4,r6			! r6 = cache row n-1
 	add	#-1,r6
-	mov.w	rw_114,r0
+	mov.w	rw_114a,r0
 	mulu.w	r0,r6
 	sts	macl,r6
 	mov.l	@(T_ROWS,r7),r0
@@ -154,40 +191,74 @@ rw_icokb:
 	mov	r4,r1			! r7 = &want[n]
 	shll2	r1
 	add	r1,r7
+	bsr	rw_sig			! r0 = 32-bit identity fingerprint (UI mode + title len + up to 16 chars)
+	nop
+	mov.l	r0,@-r15		! @r15 = new sig
 	mov.l	@(T_WANT,r7),r0
 	cmp/eq	r6,r0
-	bt	7f
+	bf	61f
+	mov.w	rw_sigo,r0
+	mov.l	@(r0,r7),r1		! previous T_SIG[n]
+	mov.l	@r15,r0			! new sig
+	cmp/eq	r1,r0
+	bf	61f
+	bra	7f			! both track id AND mode/title fingerprint unchanged
+	add	#4,r15			! pop sig
+	.p2align 1
+rw_114a:	.word 0x114
+61:	mov.w	rw_reqo,r0		! seqlock start: bump T_REQ[n] BEFORE changing state (invalidates in-flight TchAud)
+	mov.l	@(r0,r7),r1
+	add	#1,r1
+	mov.l	r1,@(r0,r7)
+	mov	#0,r1			! invalidate T_DONE[n] and T_RETRY[n] before publishing new T_WANT[n]
+	mov.l	r1,@(T_DONE,r7)
+	mov	r7,r0
+	add	#T_RETRY,r0
+	mov.l	r1,@r0
 	mov.l	r6,@(T_WANT,r7)		! a new track on this row
-	mov	r7,r1			! retry[n] = 0 (fila gris fix; disp 0x58 > @(disp,Rn) max)
-	add	#T_RETRY,r1
-	mov	#0,r0
-	mov.l	r0,@r1
-	mov.l	@(T_DONE,r7),r0
-	cmp/eq	r6,r0
-	bt	8f
-	bsr	rw_bufof		! not drawn yet: black until it is
-	nop
-	mov.w	rw_smw,r1
-	mov	#0,r7
-9:	mov.l	r7,@r0
-	dt	r1
-	bf/s	9b
-	add	#4,r0
-8:	mov	#-1,r0			! (re)apply below
+	mov.l	@r15+,r1		! pop new sig
+	mov.w	rw_sigo,r0
+	mov.l	r1,@(r0,r7)		! store T_SIG[n]
+	mov.w	rw_reqo,r0		! seqlock end: bump T_REQ[n] again (catches any TchAud snapshot mid-transition)
+	mov.l	@(r0,r7),r1
+	add	#1,r1
+	mov.l	r1,@(r0,r7)
+	mov	#-1,r0			! force reapply below (points small -> immutable all-zero RAMB+0x9000 until drawn!)
 	mov.l	r0,@r3
-7:	bsr	rw_bufof		! r0 = our RAMB buffer for row r4 (clobbers r1)
+7:	bsr	rw_bufof		! r0 = RAMB_buf(n) (clobbers r1)
 	nop
 	mov	r0,r6
+	mov.l	@(T_DONE,r7),r0		! drawn & latched for this track?
+	mov.l	@(T_WANT,r7),r1
+	cmp/eq	r1,r0
+	bt	70f
+	mov.l	@r3,r0			! unchanged track with in-flight retry preview from rv_send?
+	cmp/eq	#3,r0
+	bf	72f
+	mov.l	@(12,r3),r1
+	cmp/eq	r6,r1
+	bt	70f
+72:	mov.l	rw_big,r6		! not drawn yet: point small -> immutable all-zero RAMB+0x9000 (never races RAMB_buf)
+70:	mov	r5,r0			! forced re-entry refresh?
+	tst	#2,r0
+	bf	71f
 	mov.l	@r3,r0			! our state already applied?
 	cmp/eq	#3,r0
 	bf	71f
 	mov.l	@(12,r3),r1		! ArtReq.small == our buffer?
 	cmp/eq	r6,r1
 	bf	71f
+	mov.l	rw_big,r0		! ArtReq.big == shared black big?
+	mov.l	@(16,r3),r1
+	cmp/eq	r0,r1
+	bf	71f
 	mov	r2,r7
 	add	#0x20,r7
 	mov.l	@r7,r1			! S+0x20 small == our buffer?
 	cmp/eq	r6,r1
+	bf	71f
+	mov.l	@(4,r7),r1		! S+0x24 big == shared black big?
+	cmp/eq	r0,r1
 	bf	71f
 	mov	r2,r7
 	add	#0x1c,r7
@@ -212,15 +283,31 @@ rw_icokb:
 	mov.b	@r7,r0
 	or	#2,r0
 	mov.b	r0,@r7			! S+0x0C bit 1: send the artwork
-	mov	#1,r5
+	mov	r5,r0
+	or	#1,r0
+	mov	r0,r5
 	bra	rw_next
 	nop
 rw_none:
-	mov	r4,r1			! not ours: want[n] = 0, stock behaviour
+	mov	r4,r1			! not ours: clear want/done & bump T_REQ[n] if previously a track row
 	shll2	r1
 	add	r1,r7
-	mov	#0,r0
-	mov.l	r0,@(T_WANT,r7)
+	mov.l	@(T_WANT,r7),r0
+	tst	r0,r0
+	bt	rw_next
+	mov.w	rw_reqo,r0
+	mov.l	@(r0,r7),r1
+	add	#1,r1
+	mov.l	r1,@(r0,r7)
+	mov	#0,r1
+	mov.l	r1,@(T_DONE,r7)
+	mov.l	r1,@(T_WANT,r7)
+	mov.w	rw_sigo,r0
+	mov.l	r1,@(r0,r7)
+	mov.w	rw_reqo,r0
+	mov.l	@(r0,r7),r1
+	add	#1,r1
+	mov.l	r1,@(r0,r7)
 rw_next:
 	mov.w	rw_220,r0
 	add	r0,r2
@@ -277,7 +364,8 @@ rw_next:
 	mov	#9,r0
 	cmp/hs	r0,r4
 	bf	6b
-	tst	r5,r5
+	mov	r5,r0
+	tst	#1,r0
 	bt	rw_ret
 	mov.l	rw_side,r1		! side 0: artwork changed
 	mov.b	@r1,r0
@@ -287,6 +375,82 @@ rw_ret:
 	lds.l	@r15+,pr
 	rts
 	nop
+
+! rw_tmatch: r1 = DB cache {count, rows}, r2 = slot1+0x28 {u16 len, u16 text[]}.
+! Returns T=1 if count in 1..9, len > 0, and first min(len, 4) UTF-16 chars match row 0.
+! Clobbers r0, r3, r4, r5. Preserves r1, r2, r6, r7.
+rw_tmatch:
+	mov.l	@r1,r0
+	tst	r0,r0
+	bt	1f
+	mov	#9,r4
+	cmp/hi	r4,r0
+	bt	1f
+	mov.w	@r2,r0
+	extu.w	r0,r3
+	tst	r3,r3
+	bt	1f
+	mov	#4,r4
+	cmp/hi	r4,r3
+	bf	2f
+	mov	#4,r3
+2:	mov	r1,r4
+	add	#0x18,r4		! row 0 text (+4 +0x14)
+	mov	r2,r5
+	add	#2,r5			! slot 1 text (+0x2A)
+3:	mov.w	@r4+,r0
+	mov.w	@r5+,r2
+	cmp/eq	r2,r0
+	bf	4f
+	dt	r3
+	bf	3b
+	mov.l	rw_slot1,r2		! restore r2 = slot1 + 0x28
+	add	#0x28,r2
+	rts
+	sett
+4:	mov.l	rw_slot1,r2
+	add	#0x28,r2
+1:	rts
+	clrt
+
+! rw_sig: full-title FNV-1a 32-bit identity fingerprint from UI screen mode + row S title
+! (length + all UTF-16 chars up to 0xCF). In: r2 = UI slot S. Out: r0 = fingerprint. Preserves r2..r14.
+rw_sig:
+	mov.l	r3,@-r15
+	mov.l	r4,@-r15
+	mov.l	r5,@-r15
+	mov.l	rw_fnvb,r4		! FNV-1a 32-bit offset basis
+	mov.l	rw_fnvp,r3		! FNV-1a 32-bit prime
+	mov.l	rw_mode,r1
+	mov.l	@r1,r0			! UI screen mode (2 = browse, 3 = TAG LIST)
+	xor	r0,r4
+	mul.l	r3,r4
+	sts	macl,r4
+	mov	r2,r5
+	add	#0x28,r5		! S+0x28: u16 title len
+	mov.w	@r5+,r1
+	extu.w	r1,r1
+	xor	r1,r4
+	mul.l	r3,r4
+	sts	macl,r4
+	tst	r1,r1
+	bt	2f
+	mov.w	rw_cf,r0		! cap at slot max 0xCF (207 chars)
+	cmp/hi	r0,r1
+	bf	1f
+	mov	r0,r1
+1:	mov.w	@r5+,r0
+	extu.w	r0,r0
+	xor	r0,r4
+	mul.l	r3,r4
+	sts	macl,r4
+	dt	r1
+	bf	1b
+2:	mov	r4,r0
+	mov.l	@r15+,r5
+	mov.l	@r15+,r4
+	rts
+	mov.l	@r15+,r3
 
 ! rw_bufof: r0 = buffer of row r4 (1-8). Clobbers r1.
 rw_bufof:
@@ -303,12 +467,15 @@ rw_220:		.word 0x220
 rw_114:		.word 0x114
 rw_acc:		.word 0xACC
 rw_1180:	.word 0x1180
-rw_smw:		.word 0x1180 / 4
+rw_smw4:	.word 0x1180 / 16
+rw_reqo:	.word T_REQ
+rw_sigo:	.word T_SIG
 rw_cf:		.word 0xCF
 rw_1ca:		.word 0x2A + 0x1A0
-rw_bigw:	.word 0x6660 / 4
 	.p2align 2
 rw_mode:	.long 0x0B54336C	! UI screen mode: 2/3 browse, 4 INFO/preview
+rw_fnvb:	.long 0x811C9DC5	! FNV-1a 32-bit offset basis
+rw_fnvp:	.long 0x01000193	! FNV-1a 32-bit prime
 rw_slot1:	.long 0x0B5434EC + 0x220
 rw_ent1:	.long 0x0B543438 + 20
 rw_side:	.long 0x0B5434EC

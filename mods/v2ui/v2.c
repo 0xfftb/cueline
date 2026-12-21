@@ -451,23 +451,29 @@ static int deck_playing(void);
 static int ns_force, ns_live;
 #define NS_BANDS (SM_ALL & ~((1u << 19) - 1))	/* canvas bands 19..29 = rows 304..479 */
 
-HOT static u32 udiv(u32 n, u32 d)
+static u32 udiv(u32 n, u32 d)
 {
-	u32 q = 0, r = 0;
-	int i;
-	for (i = 31; i >= 0; i--) {
-		r = (r << 1) | ((n >> i) & 1);
-		if (r >= d) {
-			r -= d;
-			q |= 1u << i;
-		}
-	}
+	register u32 q __asm__("r1") = n;
+	register u32 v __asm__("r0") = d;
+	if (!d)
+		return 0xFFFFFFFFu;
+	__asm__ volatile(".word 0x4184" : "+r"(q) : "r"(v));	/* SH-2A hardware divu r0,r1 */
 	return q;
 }
 
-static u32 u16be(const volatile u8 *p) { return (u32)p[0] << 8 | p[1]; }
+typedef u16 __attribute__((may_alias)) u16a;
+typedef u32 __attribute__((may_alias)) u32a;
+
+static u32 u16be(const volatile u8 *p)
+{
+	if (!((u32)p & 1))
+		return *(const volatile u16a *)p;
+	return (u32)p[0] << 8 | p[1];
+}
 static u32 u32be(const volatile u8 *p)
 {
+	if (!((u32)p & 3))
+		return *(const volatile u32a *)p;
 	return (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | p[3];
 }
 
@@ -490,7 +496,13 @@ HOT static void fill(int x, int y, int w, int h, u16 c)
 		u16 *p = fb + (y + j) * W + x;
 		int n = w;
 		if ((u32)p & 2) { *p++ = c; n--; }
-		while (n >= 2) { *(u32 *)p = c2; p += 2; n -= 2; }
+		while (n >= 16) {
+			u32a *q = (u32a *)p;
+			q[0] = c2; q[1] = c2; q[2] = c2; q[3] = c2;
+			q[4] = c2; q[5] = c2; q[6] = c2; q[7] = c2;
+			p += 16; n -= 16;
+		}
+		while (n >= 2) { *(u32a *)p = c2; p += 2; n -= 2; }
 		if (n) *p = c;
 	}
 }
@@ -500,11 +512,16 @@ HOT static void fill16(u16 *p, int n, u16 c)
 {
 	u32 c2 = (u32)c << 16 | c;
 	if (n > 0 && ((u32)p & 2)) { *p++ = c; n--; }
-	while (n >= 2) { *(u32 *)p = c2; p += 2; n -= 2; }
+	while (n >= 16) {
+		u32a *q = (u32a *)p;
+		q[0] = c2; q[1] = c2; q[2] = c2; q[3] = c2;
+		q[4] = c2; q[5] = c2; q[6] = c2; q[7] = c2;
+		p += 16; n -= 16;
+	}
+	while (n >= 2) { *(u32a *)p = c2; p += 2; n -= 2; }
 	if (n > 0) *p = c;
 }
 /* P9: n pixels, src -> dst (the band's ring copy, 140 k pixels a frame): 32-bit stores, unrolled */
-typedef u32 __attribute__((may_alias)) u32a;
 HOT static void cp16(u16 *dst, const u16 *src, int n)
 {
 	if (n > 0 && ((u32)dst & 2)) { *dst++ = *src++; n--; }
@@ -611,18 +628,44 @@ HOT static int draw_glyph(const struct font *f, int x, int y, u32 code, int xmax
 		return 0;
 	stride = (g->w + 1) >> 1;
 	dmark(y, f->h);
-	for (r = 0; r < f->h; r++) {
-		const u8 *src = f->px + g->off + r * stride;
-		int yy = y + r;
+	{
+		const u8 *src = f->px + g->off;
+		const u16 *rp = ramp;
+		int gx = x + g->xoff, c0 = clip_x0 - gx, c1 = xmax - gx, r1 = f->h;
 		u16 *row;
-		if (yy < 0 || yy >= 480)
-			continue;
-		row = fb + yy * W;
-		for (c = 0; c < g->w; c++) {
-			int xx = x + g->xoff + c;
-			int a = (c & 1) ? (src[c >> 1] & 15) : (src[c >> 1] >> 4);
-			if (a && xx >= clip_x0 && xx < xmax)
-				row[xx] = ramp[a];
+		if (c0 < 0) c0 = 0;
+		if (c1 > g->w) c1 = g->w;
+		if (y + r1 > 480) r1 = 480 - y;
+		r = y < 0 ? -y : 0;
+		src += r * stride + (c0 >> 1);
+		row = fb + (y + r) * W + gx + c0;
+		if (c1 > c0)
+		for (; r < r1; r++, src += stride, row += W) {
+			const u8 *s = src;
+			u16 *d = row;
+			u32 a, b;
+			c = c1 - c0;
+			if (c0 & 1) {
+				a = *s++ & 15;
+				if (a) *d = rp[a];
+				d++; c--;
+			}
+			for (; c >= 2; c -= 2, d += 2) {
+				b = *s++;
+				if (!b) continue;
+				a = b >> 4;
+				if (a && (b & 15) && !((u32)d & 2)) {
+					*(u32a *)d = (u32)rp[a] << 16 | rp[b & 15];
+					continue;
+				}
+				if (a) d[0] = rp[a];
+				a = b & 15;
+				if (a) d[1] = rp[a];
+			}
+			if (c > 0) {
+				a = *s >> 4;
+				if (a) *d = rp[a];
+			}
 		}
 	}
 	return g->adv;
@@ -788,8 +831,7 @@ HOT static void image(const volatile u16 *src, int w, int h, int stride, int x0,
 		if (y0 + y < 0 || y0 + y >= 480)
 			continue;
 		if (w == dw) {		/* 1:1 (the rowwave cells) */
-			for (x = 0; x < dw; x++)
-				d[x] = s[x];
+			cp16(d, (const u16 *)s, dw);
 			continue;
 		}
 		{
@@ -5587,7 +5629,7 @@ extern u32 v2_epoch;
 /* P10: a rowwave cell with (almost) nothing but black and one flat line: at most 3 of its 20 rows lit */
 static int cell_blank(const volatile u16 *c)
 {
-	if (c[1444] == 0xC138 && c[1852] == 0xC138)
+	if (c[1444] == 0xC138 && c[1852] == 0xC138 && c[1446] != 0 && c[1446] == c[1853])
 		return (c[1445] & 3) == 0;
 	return 1;
 }
@@ -6199,56 +6241,53 @@ static u32 row_th(const volatile u8 *sl)
  * at 92..111). UTILITY WAVEFORM = HALF (OVSHAPE4; ov_full = 1): the wave columns mirrored around the centre row as the overview (row y
  * shows the bottom-up row 2 |y - 9.5| - 0.5 -> the base colours at the centre, the tips at both edges). Runs only
  * when the row is redrawn (its hash changed), never per frame */
-static void cell_img(const volatile u16 *src, int x0, int y0, int row_y, int row_h)
+HOT __attribute__((noinline)) static void cell_img(const volatile u16 *src, int x0, int y0, int row_y, int row_h)
 {
+	static const u16 bp[8] = { 0x13F6, 0x2C78, 0x44F9, 0x5D5A, 0x7DDB, 0x963C, 0xAEBD, 0xC71E };
+	static u8 ha[86], hb[86], hc_[86];
+	static u16 ca[86], cb[86];
 	int y, x;
-	if (src[1444] != 0xC138 || src[1852] != 0xC138)
+	u16 fl;
+	if (src[1444] != 0xC138 || src[1852] != 0xC138 || src[1446] == 0 || src[1446] != src[1853])
 		return;
-	{
-		static const u16 bp[8] = { 0x13F6, 0x2C78, 0x44F9, 0x5D5A, 0x7DDB, 0x963C, 0xAEBD, 0xC71E };
-		u16 fl = src[1445], bg0 = dm(0), c_lo = dm(0x02DB), c_mi = dm(0xFD00), c_hi = dm(0xFFFF);
-		if (fl & 2) {
-			dmark(y0, 20);
-			for (x = 0; x < 86; x++) {
-				u16 w0 = src[1680 + 2 * x], w1 = src[1680 + 2 * x + 1];
-				int knd = w0 >> 13;
-				for (y = 0; y < 20; y++) {
-					int py = y0 + y;
-					int d = ov_full ? (y < 10 ? 2 * (9 - y) : 2 * (y - 10)) : (19 - y);
-					u16 px = bg0;
-					if (py < 0 || py >= 480)
-						continue;
-					if (knd == 2) {
-						int lo = (w0 >> 8) & 31, lm = w0 & 31, lmh = w1 & 31;
-						if (d < lo) px = c_lo;
-						else if (d < lm) px = c_mi;
-						else if (d < lmh) px = c_hi;
-					} else if (knd == 1) {
-						int hh = w0 & 31;
-						if (d < hh) {
-							u16 cc = w1;
-							if (d >= ((hh + 1) >> 1))
-								cc = ((cc >> 1) & 0x7BEF) + ((cc >> 3) & 0x18E3);
-							px = dm(cc);
-						}
-					} else if (knd == 3) {
-						int hh = w0 & 31;
-						if (d < hh) {
-							u16 cc = bp[(w0 >> 8) & 7];
-							if (d >= ((hh + 1) >> 1))
-								cc = ((cc >> 1) & 0x7BEF) + ((cc >> 3) & 0x18E3);
-							px = dm(cc);
-						}
-					}
-					fb[py * W + x0 + x] = px;
-				}
+	fl = src[1445];
+	if (fl & 2) {
+		u16 bg0 = dm(0), c_lo = dm(0x02DB), c_mi = dm(0xFD00), c_hi = dm(0xFFFF);
+		const volatile u32a *w = (const volatile u32a *)(src + 1680);
+		dmark(y0, 20);
+		for (x = 0; x < 86; x++) {
+			u32 v = w[x], k = v >> 29, h = (v >> 16) & 31;
+			ha[x] = hb[x] = hc_[x] = 0;
+			if (k == 2) {
+				ha[x] = (u8)((v >> 24) & 31); hb[x] = (u8)h; hc_[x] = (u8)(v & 31);
+				ca[x] = c_lo; cb[x] = c_mi;
+			} else if (k == 1 || k == 3) {
+				u16 cc = k == 1 ? (u16)v : bp[(v >> 24) & 7];
+				ha[x] = (u8)((h + 1) >> 1); hb[x] = (u8)h;
+				ca[x] = dm(cc);
+				cb[x] = dm(((cc >> 1) & 0x7BEF) + ((cc >> 3) & 0x18E3));
 			}
 		}
-		if (fl & 1) {
-			int asz = row_h >= 38 ? 38 : (row_h - 2);
-			int ay = row_y + (row_h - asz) / 2;
-			image(src, 38, 38, 38, x0 + 92, ay, asz, asz);
+		for (y = 0; y < 20; y++) {
+			int d = ov_full ? (y < 10 ? 2 * (9 - y) : 2 * (y - 10)) : 19 - y;
+			u16 *p = fb + (y0 + y) * W + x0;
+			if (y0 + y < 0 || y0 + y >= 480)
+				continue;
+			if (!((u32)p & 2)) {
+				for (x = 0; x < 86; x += 2, p += 2) {
+					u32 a = d < ha[x] ? ca[x] : d < hb[x] ? cb[x] : d < hc_[x] ? c_hi : bg0;
+					u32 b = d < ha[x + 1] ? ca[x + 1] : d < hb[x + 1] ? cb[x + 1] : d < hc_[x + 1] ? c_hi : bg0;
+					*(u32a *)p = a << 16 | b;
+				}
+			} else {
+				for (x = 0; x < 86; x++)
+					*p++ = d < ha[x] ? ca[x] : d < hb[x] ? cb[x] : d < hc_[x] ? c_hi : bg0;
+			}
 		}
+	}
+	if (fl & 1) {
+		int asz = row_h >= 38 ? 38 : (row_h - 2);
+		image(src, 38, 38, 38, x0 + 92, row_y + (row_h - asz) / 2, asz, asz);
 	}
 }
 
@@ -7971,10 +8010,9 @@ static void browse(void)
 			h = hmix(h, (u32)pl_seen(row_th(sl)));	/* redraw when the row becomes "played" */
 			if (u32be(sl + 0x1C)) {
 				const volatile u16 *a = SMALL_ART(k + 1);
-				h = hmix(h, a[0] ^ ((u32)a[720] << 16));
 				h = hmix(h, a[1444] ^ ((u32)a[1445] << 16));
-				h = hmix(h, a[1680] ^ ((u32)a[1764] << 16));
-				h = hmix(h, a[1852]);
+				h = hmix(h, a[1446] ^ ((u32)a[1852] << 16));
+				h = hmix(h, a[1853] ^ ((u32)a[720] << 16));
 			}
 			{	/* the rowmeta text (BPM / KEY): hashed itself -- hslot(sl + 0x1A0) read a length that is
 				 * not the meta's (0): a buffer painted before the KEY arrived stayed stale (Mac QA) */
@@ -8865,12 +8903,14 @@ static int inputs_changed(void)
 	CRUMB(18);
 	h = spots(h, (const volatile u32 *)MODEL, 0x2E3C / 4, 1);	/* the GUI's whole model copy */
 	CRUMB(19);
-	for (k = 0; k < 9; k++) {	/* row cells (0xC138 packed art + wave): pixels, header magic/flags, wave, trailer magic */
+	if (own_mode == M_BROWSE)
+	for (k = 0; k < 9; k++) {	/* row cells (0xC138 packed art + wave): header magic/flags/gen, trailer magic/gen */
 		h = spots(h, (const volatile u32 *)((u32)SMALL_ART(k) + 4 * 224), 14, 4);
 		h = spots(h, (const volatile u32 *)((u32)SMALL_ART(k) + 10 * 224), 14, 4);
 		h = spots(h, (const volatile u32 *)((u32)SMALL_ART(k) + 15 * 224 + 4), 14, 4);
-		h = hmix(h, *(const volatile u32 *)((u32)SMALL_ART(k) + 2888));
-		h = hmix(h, *(const volatile u32 *)((u32)SMALL_ART(k) + 3704));
+		h = hmix(h, *(const volatile u32a *)((u32)SMALL_ART(k) + 2888));
+		h = hmix(h, *(const volatile u32a *)((u32)SMALL_ART(k) + 2892));
+		h = hmix(h, *(const volatile u32a *)((u32)SMALL_ART(k) + 3704));
 	}
 	h = spots(h, (const volatile u32 *)ART_BIG, 32, 211);
 	h = spots(h, (const volatile u32 *)OV_HDR, 4, 1);
@@ -9970,15 +10010,21 @@ static int paint_frame(u32 base)
 			 * its own windows straight into the GR3 buffers for a few frames, after our copy; the self-heal found
 			 * them only row by row. For 1 s after any change both buffers get the whole canvas every frame
 			 * (the CDJ-3000 repaints its whole display on a component change, display update timer). */
-			static u32 tr_key, tr_left;
+			static u32 tr_key, tr_left, tr_t0;
 			u32 k = (u32)screen_mode() | (u32)pop_on() << 8 | (u32)MODEL[7] << 16 | (u32)MODEL[0x0F] << 24;
+			u32 nw = now_ms();
 			if (k != tr_key) {
 				tr_key = k;
 				tr_left = 30;
+				tr_t0 = nw;
 			}
 			if (tr_left) {
-				tr_left--;
-				m = SM_ALL;
+				if (nw - tr_t0 >= 1000)
+					tr_left = 0;
+				else {
+					tr_left--;
+					m = SM_ALL;
+				}
 			}
 		}
 		if (ns_force)	/* NSFIX */

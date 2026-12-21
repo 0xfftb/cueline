@@ -54,15 +54,53 @@ static inline void fpscr_set(u32 v) { __asm__ volatile("lds %0,fpscr" : : "r"(v)
 static unsigned char arena[ARENA_SIZE] __attribute__((aligned(16)));
 static size_t arena_used;
 
-void *memcpy(void *d, const void *s, size_t n) { unsigned char *a = d; const unsigned char *b = s; while (n--) *a++ = *b++; return d; }
+typedef u32 __attribute__((may_alias)) u32a;
+
+void *memcpy(void *d, const void *s, size_t n)
+{
+	unsigned char *a = d;
+	const unsigned char *b = s;
+	if (n >= 16 && (((uintptr_t)a ^ (uintptr_t)b) & 3) == 0) {
+		while ((uintptr_t)a & 3) { *a++ = *b++; n--; }
+		u32a *ad = (u32a *)a;
+		const u32a *bs = (const u32a *)b;
+		while (n >= 16) {
+			ad[0] = bs[0]; ad[1] = bs[1]; ad[2] = bs[2]; ad[3] = bs[3];
+			ad += 4; bs += 4; n -= 16;
+		}
+		while (n >= 4) { *ad++ = *bs++; n -= 4; }
+		a = (unsigned char *)ad;
+		b = (const unsigned char *)bs;
+	}
+	while (n--) *a++ = *b++;
+	return d;
+}
 void *memmove(void *d, const void *s, size_t n)
 {
 	unsigned char *a = d; const unsigned char *b = s;
-	if (a < b) while (n--) *a++ = *b++;
-	else { a += n; b += n; while (n--) *--a = *--b; }
+	if (a < b) return memcpy(d, s, n);
+	a += n; b += n; while (n--) *--a = *--b;
 	return d;
 }
-void *memset(void *d, int c, size_t n) { unsigned char *a = d; while (n--) *a++ = (unsigned char)c; return d; }
+void *memset(void *d, int c, size_t n)
+{
+	unsigned char *a = d, v = (unsigned char)c;
+	if (n >= 16) {
+		u32 v4 = (u32)v;
+		v4 |= v4 << 8;
+		v4 |= v4 << 16;
+		while ((uintptr_t)a & 3) { *a++ = v; n--; }
+		u32a *ad = (u32a *)a;
+		while (n >= 16) {
+			ad[0] = v4; ad[1] = v4; ad[2] = v4; ad[3] = v4;
+			ad += 4; n -= 16;
+		}
+		while (n >= 4) { *ad++ = v4; n -= 4; }
+		a = (unsigned char *)ad;
+	}
+	while (n--) *a++ = v;
+	return d;
+}
 int memcmp(const void *x, const void *y, size_t n) { const unsigned char *a = x, *b = y; for (; n; n--, a++, b++) if (*a != *b) return *a - *b; return 0; }
 
 static void *a_malloc(size_t sz, void *u)
@@ -684,7 +722,12 @@ int q_read(s16 *out, int n, int live)
 		n = (int)avail;
 	}
 	t = q_tail;
-	for (int i = 0; i < n; i++) o[i] = ring[(t + (u32)i) & (RING_N - 1)];
+	{
+		u32 off = t & (RING_N - 1), n1 = RING_N - off;
+		if (n1 > (u32)n) n1 = (u32)n;
+		memcpy(o, ring + off, n1 * 4);
+		if (n1 < (u32)n) memcpy(o + n1, ring, ((u32)n - n1) * 4);
+	}
 	q_tail = t + (u32)n;
 	q_stat[1] += (u32)n;
 	return n;

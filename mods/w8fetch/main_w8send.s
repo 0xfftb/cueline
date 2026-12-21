@@ -127,14 +127,14 @@ w8send:
 	bt	run
 
 	! ---- a new target: drop what was under way ----
-6:	mov.l	r4,@(KEY,r8)
+6:	mov	#0,r0
+	mov.l	r0,@(0x38,r9)		! V3rc2: invalidate MK BEFORE updating KEY/RBID (no mixed-target key window)
+	mov.l	r4,@(KEY,r8)
 	mov.l	r5,@(RBID,r8)
 	mov.l	r4,@(CTL+8,r9)
 	mov.l	r5,@(CTL+12,r9)
-	mov	#0,r0
 	mov.l	r0,@(CTL+4,r9)		! invalid
 	mov.l	r0,@(CTL+16,r9)		! no PWV5 / grid yet
-	mov.l	r0,@(0x38,r9)		! V3rc2: no master key yet (W8S +0x78, w8cap route B)
 	mov.l	r0,@(CTL+20,r9)
 	mov.l	r0,@(D_LEFT,r8)		! the stream stops here
 	mov.l	l_pcc,r2		! V4b1: a cue block cut off with the stream is sent again
@@ -223,28 +223,14 @@ idle:	mov	r9,r2			! V4n31: an NFS answer (touch_audio w8n) not taken yet
 	bt	1f
 	bra	reap
 	nop
-1:	mov.l	@(ST,r8),r0
-	cmp/eq	#5,r0
-	bf	1f
-	bra	st5
-	nop
-1:	cmp/eq	#6,r0			! METERFIX: a "none" target waiting for its retry
-	bf	1f
-	bra	st6
-	nop
-1:	cmp/eq	#1,r0
-	bt	st1
-	cmp/eq	#2,r0
-	bt	st2
-	cmp/eq	#3,r0
-	bt	st3
-	cmp/eq	#4,r0
+1:	mov.l	@(ST,r8),r0		! ST 4 finishes its block first so BUF is always freed promptly;
+	cmp/eq	#4,r0			! ST 1 (drop old master) and ST 7 (publish new master) stay immediate
 	bt	st4
+	cmp/eq	#1,r0
+	bt	st1
 	cmp/eq	#7,r0
 	bt	st7
-	tst	r0,r0
-	bf	ret
-	! V4b1: ST 0 (nothing under way): the cue block (kind 3) when touch_audio published a new one
+	! Prioritize loaded-track cues (CC_SEQ) and cover art (AR_SEQ) ahead of W8 waits (ST 0/2/3/5/6)
 st0:	mov.l	l_pcc,r1
 	mov.l	@r1,r2			! CC_SEQ
 	mov.l	@(4,r1),r3		! CC_SENT
@@ -264,13 +250,13 @@ a4:	mov.l	l_par,r1		! G2: the loaded track's artwork block (kind 3, chunks 0x21.
 	mov.l	@r1,r2			! AR_SEQ
 	mov.l	@(4,r1),r3		! AR_SENT
 	cmp/eq	r2,r3
-	bt	ret
+	bt	st_disp
 	tst	r2,r2
-	bt	ret
+	bt	st_disp
 	mov.l	@(8,r1),r5		! AR_TOT
 	mov.w	l_amax,r0
 	cmp/hi	r0,r5
-	bt	ret
+	bt	st_disp
 	mov.l	r2,@(4,r1)
 	mov.l	l_pab,r4		! (kind 3 chunks 0x21.. : the index field is 16 bits, kind 4 would not fit)
 	mov.l	r4,@(D_PTR,r8)
@@ -287,6 +273,22 @@ a4:	mov.l	l_par,r1		! G2: the loaded track's artwork block (kind 3, chunks 0x21.
 	add	r6,r0
 	mov.l	r0,@(D_LAST,r8)
 	mov.l	r5,@(D_LEFT,r8)
+	bra	ret
+	nop
+st_disp:
+	mov.l	@(ST,r8),r0
+	cmp/eq	#5,r0
+	bf	1f
+	bra	st5
+	nop
+1:	cmp/eq	#6,r0			! METERFIX: a "none" target waiting for its retry
+	bf	1f
+	bra	st6
+	nop
+1:	cmp/eq	#2,r0
+	bt	st2
+	cmp/eq	#3,r0
+	bt	st3
 	bra	ret
 	nop
 st7:	mov	#1,r0			! 7: the control record, valid
@@ -310,14 +312,22 @@ st3:	mov.l	@(RDY,r8),r0		! 3: wait for w8cap
 	bf	3f
 	bra	st3w			! V4n31: no reply in 10 s -> the NFS lookup; V4n24: meanwhile the cue /
 	nop				!   artwork blocks (a DB reply that never comes kept them from going out)
-3:	mov	#0,r0
-	mov.l	r0,@(RDY,r8)
-	mov.l	@(RPTR,r8),r4
+3:	mov.l	@(RPTR,r8),r4		! snapshot all reply fields BEFORE clearing RDY
 	mov.l	@(GPTR,r9),r5
 	mov.l	@(RRB,r8),r0
+	mov	r9,r2
+	add	#0x40,r2		! r2 = W8N
+	mov.l	@(RTID,r2),r6
+	mov	#0,r1
+	mov.l	r1,@(RDY,r8)
 	mov.l	@(RBID,r8),r1
 	cmp/eq	r1,r0
-	bf	drop			! for an older target: keep waiting
+	bf	drop			! for an older target (rbid mismatch): keep waiting
+	mov.l	@(KEY,r8),r0
+	shll8	r0
+	shlr8	r0
+	cmp/eq	r6,r0
+	bf	drop			! for another master/slot/media (tid mismatch): keep waiting
 	tst	r4,r4
 	bf	take
 	bsr	free0			! no PWV5 there (a CDJ-3000 master): its grid dropped,
@@ -459,7 +469,7 @@ st3w:	mov.l	m_tick,r1		! 3, no reply yet: 10 s at most (a late one is freed by w
 	mov.w	m_t3,r0
 	cmp/hi	r0,r1
 	bt	nfs
-	bra	st0
+	bra	ret
 	nop
 nfs:	mov.l	m_kill,r0		! V4n36 trace: MASTER WAVE NFS killed (modsmenu kill_v +4 = 0) -> no NFS
 	mov.l	@(4,r0),r0		!   lookup (the flat line / grid alone, as before V4n31)
@@ -510,14 +520,14 @@ st6:	mov	r9,r2
 	sub	r3,r1
 	cmp/hi	r0,r1
 	bt	1f
-	bra	st0
+	bra	ret
 	nop
 1:	mov.l	@(N_RCNT,r2),r3
 	add	#1,r3
 	mov.l	r3,@(N_RCNT,r2)
 	bra	st2
 	nop
-	! 5: wait for the NFS lookup, 60 s at most (then cancelled: KEY 0); meanwhile st0's blocks
+	! 5: wait for the NFS lookup, 60 s at most (then cancelled: KEY 0); st0 already ran this frame
 st5:	mov.l	m_tick,r1
 	mov.l	@r1,r1
 	mov.l	@(TMR,r8),r0
@@ -525,13 +535,13 @@ st5:	mov.l	m_tick,r1
 	mov.l	m_t5,r0
 	cmp/hi	r0,r1
 	bt	1f
-	bra	st0
+	bra	ret
 	nop
 1:	mov	r9,r2
 	add	#0x40,r2
 	mov	#0,r0
 	mov.l	r0,@(N_KEY,r2)
-	bra	st0
+	bra	ret
 	mov.l	r0,@(ST,r8)
 	! an answer (r0 = ANS, r2 = W8N): ours (ST 5, the open request) is streamed as a DB reply would
 	! be; any other has its blocks freed

@@ -42,6 +42,7 @@
 	.equ	N_PTR, 20
 	.equ	N_GPTR, 24
 	.equ	N_CON, 28
+	.equ	RTID, 32		! w8cap -> w8send: request tid word (source | slot<<8 | type<<16)
 	.equ	N_JOB, 36		! touch_audio's (+40 tries, +44 diag bits)
 	.equ	N_RCNT, 48		! METERFIX: w8send's retries of a "none" target (zeroed on a new target)
 	.equ	W8MBX, 0x5738		! the reply "mailbox" of our requests
@@ -71,3 +72,4 @@
 ! a bare tag (no u32 prefix); byte 1 the status of w7fb's PWV7 fetch (1 ok, 0xFF error, 0xFE unsupported,
 ! 0 not tried); byte 0 = 0. W8D + 4: the first word of the last PWV7 block.
 	.equ	W8D, W8N+52
+	.equ	MK_TID, 60		! w8cap -> modsmenu: request tid for W8S+0x78 MK key (W8S+0xBC)

@@ -3382,10 +3382,23 @@ vq_oldmk:	mov.l	vq_mk,r1		! V3rc1: bits 8-12 the LINK master's key (touch_audio 
 	mov.l	@(0x28,r1),r5
 	cmp/eq	r4,r5
 	bf	8f
+	mov	r1,r4			! verify MK_TID (W8S+0xBC) == w8send KEY & 0x00FFFFFF
+	add	#0x40,r4
+	mov	#0x7C,r0
+	mov.l	@(r0,r4),r4
+	mov.l	@(0x24,r1),r5
+	shll8	r5
+	shlr8	r5
+	cmp/eq	r4,r5
+	bf	8f
 	mov	r3,r0
 	shlr16	r0
 	mov.w	vq_mkm,r4
 	cmp/eq	r4,r0
+	bf	8f
+	mov	#0x78,r0		! re-read MK marker after verifying rbid + tid (reject mixed snapshot)
+	mov.l	@(r0,r1),r4
+	cmp/eq	r3,r4
 	bf	8f
 	mov	r3,r0
 	and	#31,r0
