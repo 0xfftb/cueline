@@ -5588,6 +5588,8 @@ extern u32 v2_epoch;
 static int cell_blank(const volatile u16 *c)
 {
 	int y, x, rows = 0;
+	if (c[1444] == 0xC138)
+		return (c[1445] & 3) == 0;
 	for (y = 0; y < 20; y++) {
 		int lit = 0;
 		for (x = 0; x < 112 && !lit; x += 3) {
@@ -6016,8 +6018,8 @@ static void trk_hdr(int x1, const char *cnt, u32 sid1)
 	fill(RAIL_W, 60, x1 - RAIL_W, 28, C_HDR);
 	fill(RAIL_W, 88, x1 - RAIL_W, 2, C_BLACK);
 	text(&f_s, RAIL_W + 8, 67, "PREVIEW", C_LBL, C_HDR);
-	hdr_lbl(RAIL_W + 130, "#", def, 1);
-	x = text(&f_s, RAIL_W + 180, 67, "TRACK", sid1 == 0xA2 ? C_SORTB : C_LBL, C_HDR);
+	hdr_lbl(RAIL_W + 150, "#", def, 1);
+	x = text(&f_s, RAIL_W + 200, 67, "TRACK", sid1 == 0xA2 ? C_SORTB : C_LBL, C_HDR);
 	tri(x + 7, 70, sid1 == 0xA2 ? C_SORTB : C_LBL);
 	if (cnt[5])
 		text(&f_s, x + 18, 67, cnt + 6, C_LBL, C_HDR);
@@ -6206,9 +6208,56 @@ static u32 row_th(const volatile u8 *sl)
  * at 92..111). UTILITY WAVEFORM = HALF (OVSHAPE4; ov_full = 1): the wave columns mirrored around the centre row as the overview (row y
  * shows the bottom-up row 2 |y - 9.5| - 0.5 -> the base colours at the centre, the tips at both edges). Runs only
  * when the row is redrawn (its hash changed), never per frame */
-static void cell_img(const volatile u16 *src, int x0, int y0)
+static void cell_img(const volatile u16 *src, int x0, int y0, int row_y, int row_h)
 {
 	int y, x;
+	if (src[1444] == 0xC138) {
+		static const u16 bp[8] = { 0x13F6, 0x2C78, 0x44F9, 0x5D5A, 0x7DDB, 0x963C, 0xAEBD, 0xC71E };
+		u16 fl = src[1445], bg0 = dm(0), c_lo = dm(0x02DB), c_mi = dm(0xFD00), c_hi = dm(0xFFFF);
+		if (fl & 2) {
+			dmark(y0, 20);
+			for (x = 0; x < 86; x++) {
+				u16 w0 = src[1680 + 2 * x], w1 = src[1680 + 2 * x + 1];
+				int knd = w0 >> 13;
+				for (y = 0; y < 20; y++) {
+					int py = y0 + y;
+					int d = ov_full ? (y < 10 ? 2 * (9 - y) : 2 * (y - 10)) : (19 - y);
+					u16 px = bg0;
+					if (py < 0 || py >= 480)
+						continue;
+					if (knd == 2) {
+						int lo = (w0 >> 8) & 31, lm = w0 & 31, lmh = w1 & 31;
+						if (d < lo) px = c_lo;
+						else if (d < lm) px = c_mi;
+						else if (d < lmh) px = c_hi;
+					} else if (knd == 1) {
+						int hh = w0 & 31;
+						if (d < hh) {
+							u16 cc = w1;
+							if (d >= ((hh + 1) >> 1))
+								cc = ((cc >> 1) & 0x7BEF) + ((cc >> 3) & 0x18E3);
+							px = dm(cc);
+						}
+					} else if (knd == 3) {
+						int hh = w0 & 31;
+						if (d < hh) {
+							u16 cc = bp[(w0 >> 8) & 7];
+							if (d >= ((hh + 1) >> 1))
+								cc = ((cc >> 1) & 0x7BEF) + ((cc >> 3) & 0x18E3);
+							px = dm(cc);
+						}
+					}
+					fb[py * W + x0 + x] = px;
+				}
+			}
+		}
+		if (fl & 1) {
+			int asz = row_h >= 38 ? 38 : (row_h - 2);
+			int ay = row_y + (row_h - asz) / 2;
+			image(src, 38, 38, 38, x0 + 92, ay, asz, asz);
+		}
+		return;
+	}
 	if (!ov_full) {
 		image(src, 112, 20, 112, x0, y0, 112, 20);
 		return;
@@ -6231,7 +6280,7 @@ static void track_row(int sid, int k, int y, int h, int x1, u32 sid1, int unfocu
 {
 	const volatile u8 *sl = SLOT(0, k + 1);
 	u32 flags = u32be(sl + 0x0C), id = u16be(sl + 0x14);
-	int n = u16len(sl), cursor = flags & 8, ty = y + (h - 25) / 2, x = RAIL_W + 132, tmax = x1 - 132;
+	int n = u16len(sl), cursor = flags & 8, ty = y + (h - 25) / 2, x = RAIL_W + 152, tmax = x1 - 132;
 	u32 num = row_no(k);
 	u16 bg = V3E_PROW == k && !cursor ? C_PRESS : cursor ? (unfocus ? C_UNF : C_SEL) : (k & 1) ? C_ROW2 : C_BLACK;
 	u16 fg = (flags & 1) && !cursor ? C_DIM : C_WHITE;
@@ -6252,7 +6301,7 @@ static void track_row(int sid, int k, int y, int h, int x1, u32 sid1, int unfocu
 			if (cell_blank(SMALL_ART(k + 1)))
 				;	/* V3rc2: no preview data (no analysis): nothing, as the 3000 (was a black bar) */
 			else
-				cell_img(SMALL_ART(k + 1), RAIL_W + 8, cy);
+				cell_img(SMALL_ART(k + 1), RAIL_W + 8, cy, y, h);
 			if (V3E_PV_ROW == k + 1) {	/* V4n10 (3000 emu): the preview's playing point = a GREEN line,
 							 * nothing dimmed */
 				int px = (int)udiv((V3E_PV_COL > 599 ? 599 : V3E_PV_COL) * 86, 600);	/* REVIEW 1124 b.9: stay in the cell */	/* V4n28 (audit): the wave is 86 columns, not 112 */
@@ -6264,12 +6313,12 @@ static void track_row(int sid, int k, int y, int h, int x1, u32 sid1, int unfocu
 			char b[6];	/* V3rc2: the 3000's "001" in the title's size and colour */
 			if (num < 1000) {
 				b[0] = '0' + udiv(num, 100); b[1] = '0' + udiv(num, 10) % 10; b[2] = '0' + num % 10; b[3] = 0;
-				text_r(&f_m, RAIL_W + 166, ty, b, cursor ? C_WHITE : fg, bg);
+				text_r(&f_m, RAIL_W + 186, ty, b, cursor ? C_WHITE : fg, bg);
 			} else {
 				fmt_u(b, num);
-				text_r(&f_s, RAIL_W + 166, ty + 4, b, cursor ? C_WHITE : fg, bg);
+				text_r(&f_s, RAIL_W + 186, ty + 4, b, cursor ? C_WHITE : fg, bg);
 			}
-			x = RAIL_W + 174;
+			x = RAIL_W + 194;
 		}
 #else
 		(void)num;
@@ -7946,8 +7995,9 @@ static void browse(void)
 			h = hmix(h, (u32)pl_seen(row_th(sl)));	/* redraw when the row becomes "played" */
 			if (u32be(sl + 0x1C)) {
 				const volatile u16 *a = SMALL_ART(k + 1);
-				h = hmix(h, a[0] ^ a[561] << 16);
-				h = hmix(h, a[1120] ^ a[2239] << 16);
+				h = hmix(h, a[0] ^ ((u32)a[720] << 16));
+				h = hmix(h, a[1444] ^ ((u32)a[1445] << 16));
+				h = hmix(h, a[1680] ^ ((u32)a[1764] << 16));
 			}
 			{	/* the rowmeta text (BPM / KEY): hashed itself -- hslot(sl + 0x1A0) read a length that is
 				 * not the meta's (0): a buffer painted before the KEY arrived stayed stale (Mac QA) */

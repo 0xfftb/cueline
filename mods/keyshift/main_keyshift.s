@@ -1373,6 +1373,146 @@ kx_fthr:		! Q30 2^((i - 49.5) / 1200), i = 0..98
 	.long	0x41706fca, 0x417a1db6, 0x4183cd11, 0x418d7dda, 0x41973012, 0x41a0e3b9, 0x41aa98d0, 0x41b44f56
 	.long	0x41be074c, 0x41c7c0b2, 0x41d17b89
 
+! ---------------------------------------------------------------------------
+! Dual fixed physical Beat Jump on the 4 Memory Cue buttons:
+!   CALL < (not looping, 0x084E15DC) -> beat jump code 10 (-32 beats)
+!   CALL > (not looping, 0x084E15C8) -> beat jump code 11 (+32 beats)
+!   DELETE (0x084E1604)              -> beat jump code 8  (-16 beats)
+!   MEMORY (0x084E15F0)              -> beat jump code 9  (+16 beats)
+! While inside an active loop, CALL < / > still route to 0x084E180C / 0x084E1820
+! (LOOP 1/2X / 2X), untouched.
+! bj_clr guards touch_event's per-frame 0..13 clear loop (0x084ED9F0) so held
+! physical presses are not wiped before the consumer reads them.
+! Update safety: *0x0A35DF3C == 1 checked on every entry.
+! ---------------------------------------------------------------------------
+	.p2align 2
+	.global	bj_m32, bj_p32, bj_m16, bj_p16, bj_clr
+bj_m32:
+	mov.l	B_boot,r0
+	mov.l	@r0,r0
+	cmp/eq	#1,r0
+	bf	1f
+	tst	r4,r4
+	bf	1f
+	mov	r5,r6
+	mov	#10,r5
+	bra	bj_do
+	mov	#4,r3
+1:	mov.l	B_c32l,r0
+	jmp	@r0
+	nop
+
+bj_p32:
+	mov.l	B_boot,r0
+	mov.l	@r0,r0
+	cmp/eq	#1,r0
+	bf	1f
+	tst	r4,r4
+	bf	1f
+	mov	r5,r6
+	mov	#11,r5
+	bra	bj_do
+	mov	#8,r3
+1:	mov.l	B_c32r,r0
+	jmp	@r0
+	nop
+
+bj_m16:
+	mov.l	B_boot,r0
+	mov.l	@r0,r0
+	cmp/eq	#1,r0
+	bf	1f
+	tst	r4,r4
+	bf	1f
+	mov	r5,r6
+	mov	#8,r5
+	bra	bj_do
+	mov	#1,r3
+1:	mov.l	B_c16l,r0
+	jmp	@r0
+	nop
+
+bj_p16:
+	mov.l	B_boot,r0
+	mov.l	@r0,r0
+	cmp/eq	#1,r0
+	bf	1f
+	tst	r4,r4
+	bf	1f
+	mov	r5,r6
+	mov	#9,r5
+	bra	bj_do
+	mov	#2,r3
+1:	mov.l	B_c16r,r0
+	jmp	@r0
+	nop
+
+! bj_do(r4=0, r5=code 8..11, r6=level 0/1, r3=bit 1/2/4/8): edge-only writes to 0x084E19C0
+bj_do:
+	mov.l	B_held,r1
+	mov.l	@r1,r2
+	mov	r2,r0
+	tst	r3,r0
+	bt	1f
+	tst	r6,r6
+	bf	9f
+	not	r3,r0
+	and	r0,r2
+	mov.l	r2,@r1
+	mov.l	B_req,r0
+	jmp	@r0
+	nop
+1:	tst	r6,r6
+	bt	9f
+	or	r3,r2
+	mov.l	r2,@r1
+	mov.l	B_req,r0
+	jmp	@r0
+	nop
+9:	rts
+	nop
+
+! bj_clr(r4=deck, r5=code 0..13, r6=level 0/1): guard touch_event's clear loop
+bj_clr:
+	mov.l	B_boot,r0
+	mov.l	@r0,r0
+	cmp/eq	#1,r0
+	bf	bc_st
+	tst	r4,r4
+	bf	bc_st
+	tst	r6,r6
+	bf	bc_st
+	mov	r5,r0
+	add	#-8,r0
+	mov	#4,r1
+	cmp/hs	r1,r0
+	bt	bc_st
+	mov	#1,r2
+	tst	r0,r0
+	bt	2f
+1:	shll	r2
+	dt	r0
+	bf	1b
+2:	mov.l	B_held,r1
+	mov.l	@r1,r0
+	tst	r2,r0
+	bt	bc_st
+	rts
+	nop
+bc_st:
+	mov.l	B_req,r0
+	jmp	@r0
+	nop
+
+	.p2align 2
+B_boot:	.long	0x0A35DF3C
+B_held:	.long	bj_held
+B_req:	.long	0x084E19C0
+B_c32l:	.long	0x084E15DC
+B_c32r:	.long	0x084E15C8
+B_c16l:	.long	0x084E1604
+B_c16r:	.long	0x084E15F0
+bj_held: .long	0
 
 	.global	ks_end
 ks_end:

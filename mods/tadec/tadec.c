@@ -748,11 +748,11 @@ int tadec_jpeg(const unsigned char *jpg, int len, u16 *dst, void *arena)
 	jused = 0;
 	img = stbi_load_from_memory(jpg, len, &w, &h, &n, 3);
 	if (!img || w < 1 || h < 1) return -1;
-	for (y = 0; y < 20; y++) {                /* box average onto 20x20 */
-		int y0 = y * h / 20, y1 = (y + 1) * h / 20;
+	for (y = 0; y < 38; y++) {                /* box average onto 38x38 */
+		int y0 = y * h / 38, y1 = (y + 1) * h / 38;
 		if (y1 <= y0) y1 = y0 + 1;
-		for (x = 0; x < 20; x++) {
-			int x0 = x * w / 20, x1 = (x + 1) * w / 20, xx, yy;
+		for (x = 0; x < 38; x++) {
+			int x0 = x * w / 38, x1 = (x + 1) * w / 38, xx, yy;
 			u32 r = 0, g = 0, b = 0, c = 0;
 			if (x1 <= x0) x1 = x0 + 1;
 			for (yy = y0; yy < y1; yy++)
@@ -761,7 +761,7 @@ int tadec_jpeg(const unsigned char *jpg, int len, u16 *dst, void *arena)
 					r += p[0]; g += p[1]; b += p[2]; c++;
 				}
 			r /= c; g /= c; b /= c;
-			dst[y * 20 + x] = (u16)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+			dst[y * 38 + x] = (u16)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
 		}
 	}
 	return 0;

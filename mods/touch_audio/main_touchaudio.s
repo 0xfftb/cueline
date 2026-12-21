@@ -4927,50 +4927,46 @@ rw_draw:
 	mov.l	r0,@(4,r15)
 	mov.w	rd_k4m,r0
 	mov.l	r0,@(8,r15)
-	mov	#RD_W-26,r0		! V4n19 (user): FIXED layout, art or not -- the wave always 86 columns,
-	mov.l	r0,@(12,r15)		!   a 6-px gap, the 20x20 artwork slot at the right (the 3000's thumbnail
-	mov.w	rd_k12am,r0		!   after the preview wave); no artwork = the slot left empty
+	mov	#RD_W-26,r0		! 38x38 artwork + packed 86-col wave inside the 0x1180-byte cell:
+	mov.l	r0,@(12,r15)		!   u16[0..1443] = 38x38 RGB565 art, u16[1444] = 0xC138 magic,
+	mov.w	rd_k12am,r0		!   u16[1445] = flags (bit0 art, bit1 wave), u16[1680..1851] = 86x2 wave
 	mov.l	r0,@(4,r15)
 	mov.w	rd_k4am,r0
 	mov.l	r0,@(8,r15)
-	mov	r11,r2			! clear columns 86..111 (gap + slot) of all 20 rows
-	add	#127,r2
-	add	#45,r2			! +172
-	mov	#20,r3
-1:	mov	#26,r5
-	mov	r2,r6
-	mov	#0,r0
-3:	mov.w	r0,@r6
-	dt	r5
-	bf/s	3b
-	add	#2,r6
-	mov.w	rd_224m,r0
-	dt	r3
-	bf/s	1b
-	add	r0,r2
-	mov.l	rd_artok,r0		! an artwork: copy it into the slot
+	mov.l	rd_artok,r0
 	mov.l	@r0,r0
 	tst	r0,r0
-	bt	2f
-	mov	#TP_JBUF,r0		! copy it: 20 rows of 20 pixels
+	bt	1f
+	mov	#TP_JBUF,r0		! copy 38x38 = 1444 u16s from TP_JBUF + 0x1C000 into r11[0..2887]
 	mov.l	@(r0,r9),r1
 	mov.l	rd_jout,r0
-	add	r0,r1			! r1 = the 20x20 out
+	add	r0,r1
 	mov	r11,r2
-	add	#127,r2			! (+184: past the wave's 86 columns + the gap, two steps for the imm range)
-	add	#57,r2
-	mov	#20,r3
-1:	mov	#20,r5
-	mov	r2,r6
+	mov.w	rd_artn,r3
 3:	mov.w	@r1+,r0
-	mov.w	r0,@r6
-	dt	r5
-	bf/s	3b
-	add	#2,r6
-	mov.w	rd_224m,r0
+	mov.w	r0,@r2
 	dt	r3
-	bf/s	1b
-	add	r0,r2
+	bf/s	3b
+	add	#2,r2
+	bra	4f
+	mov	#1,r4			! flags = 1 (has_art)
+1:	mov	r11,r2			! no art: clear 2888 bytes (1444 u16s)
+	mov.w	rd_artn,r3
+	mov	#0,r0
+3:	mov.w	r0,@r2
+	dt	r3
+	bf/s	3b
+	add	#2,r2
+	mov	#0,r4			! flags = 0
+4:	mov.w	rd_mag,r0		! header at r11 + 2888 (u16[1444..1447])
+	mov.w	r0,@r2
+	add	#2,r2
+	mov.w	r4,@r2
+	add	#2,r2
+	mov	#0,r0
+	mov.w	r0,@r2
+	add	#2,r2
+	mov.w	r0,@r2
 2:	mov.l	@r15,r13		! r13 = x
 rd_col:	mov	#TP_RWC,r0
 	mov.l	@(r0,r9),r0
@@ -4991,6 +4987,8 @@ rd_k12m:	.word 10971
 rd_k4m:	.word 3657
 rd_k12am:	.word 14288
 rd_k4am:	.word 4763
+rd_artn:	.word 1444		! 38 * 38 pixels
+rd_mag:		.word 0xC138		! packed 38x38 art + 86-col wave magic
 	.p2align 2
 rd_3bp:	.long rd_3b - rd_3bp
 rd_c1:
@@ -5109,11 +5107,10 @@ rd_blue:
 	mov.l	@(r0,r9),r0
 	tst	r0,r0
 	bf	1f
-	mov	#1,r2			! no PWAV: a flat grey line
-	mova	rd_pal,r0
-	add	#16,r0
-	bra	rd_paint
-	mov.w	@r0,r3
+	mov	#0,r2			! no PWAV: blank wave (artwork still shown if present)
+	mov	#0,r3
+	bra	rd_store
+	mov	#0,r0
 1:	ld	r12,D_BUF		! PWAV columns [x*400/112, (x+1)*400/112)
 	mov.w	rd_brwave,r0
 	add	r0,r12
@@ -5159,30 +5156,35 @@ rd_blue:
 	shlr2	r2
 	bra	rd_paintl
 	nop
-rd_paint:				! column x: rows [10 - half, 10 + half) in r3
+rd_paint:				! RGB PWV4: r2 = half (0..10), r3 = RGB565 colour
+	tst	r2,r2
+	bt	rd_stz
+	add	r2,r2			! full height 2..20
+	mov.w	rd_k1,r0
+	or	r0,r2			! w0 = 0x2000 | height
+	bra	rd_store
+	mov	#1,r0
+rd_stz:	mov	#0,r2
+	mov	#0,r3
+	mov	#0,r0
+rd_store:				! r2 = w0, r3 = w1, r0 != 0 -> has_wave
+	tst	r0,r0
+	bt	1f
+	mov.w	rd_hfl,r0
 	mov	r11,r1
-	mov	r13,r0
-	add	r0,r0
-	add	r0,r1			! r1 = &pix[0][x]
-	mov	#0,r7			! y
-6:	mov	#RD_H/2,r0
-	sub	r2,r0
-	cmp/ge	r0,r7
-	bf	7f
-	mov	#RD_H/2,r0
-	add	r2,r0
-	cmp/ge	r0,r7
-	bt	7f
-	bra	8f
-	mov.w	r3,@r1
-7:	mov	#0,r0
-	mov.w	r0,@r1
-8:	mov.w	rd_224,r0
 	add	r0,r1
-	add	#1,r7
-	mov	#RD_H,r0
-	cmp/hs	r0,r7
-	bf	6b
+	mov.w	@r1,r0
+	or	#2,r0
+	mov.w	r0,@r1
+1:	mov.w	rd_wof,r0
+	mov	r11,r1
+	add	r0,r1
+	mov	r13,r0
+	shll2	r0
+	add	r0,r1
+	mov.w	r2,@r1
+	add	#2,r1
+	mov.w	r3,@r1
 rd_next:	add	#1,r13
 	mov.l	@(12,r15),r0
 	cmp/hs	r0,r13
@@ -5207,6 +5209,9 @@ rd_k4:		.word 3657		! 400 / 112 * 1024
 rd_k12a:	.word 14288		! 1200 / 86 * 1024
 rd_k4a:		.word 4763		! 400 / 86 * 1024
 rd_330:		.word 660		! 20 / 31 * 1024
+rd_k1:		.word 0x2000		! RGB wave kind
+rd_hfl:		.word 2890		! flags offset (u16[1445])
+rd_wof:		.word 3360		! wave offset (u16[1680])
 	.p2align 2
 rd_pal:		.short 0x1A5F, 0x229F, 0x2AFF, 0x3B5F	! whiteness 0-7: light blue
 		.short 0x5BBF, 0x7C1F, 0xA51F, 0xDEFF	!   to near white
@@ -5922,7 +5927,7 @@ ra_blob:	.long TADEC	! tadec
 ra_entry:	.long TADEC+0x14	! tadec_jpeg
 ra_malloc:	.long 0x08344A9C
 ra_len:		.long RAMB+0x100A4	! D4: the file's length (ja_req)
-ra_size:	.long 0x1C000 + 800	! file 16 KB, arena 96 KB, 20x20 out
+ra_size:	.long 0x1C000 + 2888	! file 16 KB, arena 96 KB, 38x38 out
 ra_jout:	.long 0x1C000
 ra_dir:		.ascii	":/PIONEER/Artwork/\0"
 	.p2align 2
@@ -6249,14 +6254,17 @@ bx_c:	mov.w	@r5+,r0
 	add	r0,r4
 	dt	r6
 	bf	bx_r
-	mov.l	@r15,r0			! reciprocal 65536 / count
-	mov.w	bx_k2621,r4
-	cmp/eq	#25,r0
+	mov.l	@r15,r0			! reciprocal 65536 / count (count in {6, 8, 9, 12} for 38x38)
+	mov.w	bx_k10923,r4
+	cmp/eq	#6,r0
 	bt	1f
-	mov.w	bx_k2184,r4
-	cmp/eq	#30,r0
+	mov.w	bx_k8193,r4
+	cmp/eq	#8,r0
 	bt	1f
-	mov.w	bx_k1820,r4
+	mov.w	bx_k7282,r4
+	cmp/eq	#9,r0
+	bt	1f
+	mov.w	bx_k5462,r4
 1:	mulu.w	r4,r1			! R
 	sts	macl,r1
 	shlr16	r1
@@ -6277,7 +6285,7 @@ bx_c:	mov.w	@r5+,r0
 	mov.w	r1,@r13
 	add	#2,r13
 	add	#1,r10
-	mov	#20,r0
+	mov	#38,r0
 	cmp/hs	r0,r10
 	bf	bx_x
 	add	#1,r14
@@ -6293,11 +6301,11 @@ bx_c:	mov.w	@r5+,r0
 	lds.l	@r15+,pr
 	rts
 	nop
-! bx_sc: r0 = (r1 * r2) / 20 (r1 <= 20, r2 <= 117: < 2400, 3277 / 65536 is exact there). Clobbers r1, r0.
+! bx_sc: r0 = (r1 * r2) / 38 (r1 <= 38, r2 <= 117: 1725 / 65536 is 100% exact). Clobbers r1, r0.
 bx_sc:
 	mulu.w	r2,r1
 	sts	macl,r1
-	mov.w	bx_k3277,r0
+	mov.w	bx_k1725,r0
 	mulu.w	r0,r1
 	sts	macl,r0
 	rts
@@ -6307,10 +6315,11 @@ bx_so:		.word	0x4000
 bx_bo:		.word	0x1180
 bx_out:		.word	0x1C000 >> 4		! (<< 4)
 bx_224:		.word	0xE0
-bx_k3277:	.word	3277
-bx_k2621:	.word	2621
-bx_k2184:	.word	2184
-bx_k1820:	.word	1820
+bx_k1725:	.word	1725
+bx_k10923:	.word	10923
+bx_k8193:	.word	8193
+bx_k7282:	.word	7282
+bx_k5462:	.word	5462
 	.p2align 2
 
 ! keys_build: once, the key names: export.pdb's key table (type 5: +0 id,
@@ -6800,50 +6809,31 @@ rt_c4:	cmp/hi	r1,r5
 rt_c5:	cmp/hi	r1,r6
 	bf	rt_c6
 	mov	r1,r6
-rt_c6:	mov	r11,r1
-	mov	r13,r0
-	add	r0,r0
-	add	r0,r1			! r1 = &pix[0][x]
-	mov	#0,r7			! y
-rt_y:	mov	#RD_H-1,r2
-	sub	r7,r2			! d = rows above the bottom
-	cmp/hi	r2,r4			! d < low
-	bf	rt_k1
-	mov.w	rt_cl,r3
-	bra	rt_w
+rt_c6:	tst	r6,r6			! pack 3BAND column: w0 = 0x4000 | (lo<<8) | lm, w1 = lmh
+	bt	rt_z
+	mov	r4,r2
+	shll8	r2
+	or	r5,r2
+	mov.w	rt_k2,r0
+	or	r0,r2
+	mov	r6,r3
+	mov	#1,r0
+	bra	rt_go
 	nop
-rt_k1:	cmp/hi	r2,r5			! d < low+mid
-	bf	rt_k2
-	mov.w	rt_cm,r3
-	bra	rt_w
-	nop
-rt_k2:	cmp/hi	r2,r6			! d < low+mid+high
-	bf	rt_k4
-	mov.w	rt_ch,r3
-	bra	rt_w
-	nop
-rt_k4:	mov	#0,r3
-rt_w:	mov.w	r3,@r1
-	mov.w	rt_224,r0
-	add	r0,r1
-	add	#1,r7
-	mov	#RD_H,r0
-	cmp/hs	r0,r7
-	bf	rt_y
-	mova	rt_np,r0
+rt_z:	mov	#0,r2
+	mov	#0,r3
+	mov	#0,r0
+rt_go:	mov	r0,r4			! keep non-blank flag across mova
+	mova	rt_stp,r0
 	mov.l	@r0,r1
 	add	r0,r1
 	jmp	@r1
-	nop
+	mov	r4,r0
 	.p2align 2
-rt_np:	.long rd_next - rt_np
+rt_stp:	.long rd_store - rt_stp
 rt_1023:	.word 1023
 rt_brw4:	.word B_RW4
-rt_224:	.word RD_W * 2
-rt_ch:		.word 0xFFFF		! white (3000 browse 3BAND high)
-rt_cm:		.word 0xFD00		! #FFA000 (3000 browse mid)
-rt_cm2:		.word 0xFCC5		! #FE9B28 (wc_m2)
-rt_cl:		.word 0x02DB		! #0059D8 (3000 browse low)
+rt_k2:		.word 0x4000
 	.p2align 2
 t6_bap:		.word B_APATH
 t6_brw4:	.word B_RW4
@@ -6851,101 +6841,29 @@ t6_3600:	.word 3600
 	.p2align 2
 t6_pwv6:	.ascii	"PWV6"
 	.p2align 2
-! V4n21: the 3000's browse preview is bottom-anchored (not mirrored), 100 % of the row.
-! rd_paintb: r2 = height, r3 = colour: the lower half full, the upper x0.625 (RGB two-tone).
-rd_paintb:
-	mov	r3,r4
-	mov	r3,r5
-	shlr	r5
-	mov.w	rb_m1,r0
-	and	r0,r5
-	mov	r3,r6
-	shlr2	r6
-	shlr	r6
-	mov.w	rb_m3,r0
-	and	r0,r6
-	add	r6,r5			! r5 = outer colour
-	mov	r2,r6
-	add	#1,r6
-	shlr	r6			! r6 = inner rows
-	mov	r11,r1
-	mov	r13,r0
-	add	r0,r0
-	add	r0,r1
-	mov	#0,r7
-1:	mov	#RD_H-1,r0
-	sub	r7,r0			! d = rows above the bottom
-	cmp/hs	r2,r0
-	bt	2f
-	cmp/hs	r6,r0
-	bt	3f
-	bra	4f
-	mov.w	r4,@r1
-3:	bra	4f
-	mov.w	r5,@r1
-2:	mov	#0,r0
-	mov.w	r0,@r1
-4:	mov.w	rb_224,r0
-	add	r0,r1
-	add	#1,r7
-	mov	#RD_H,r0
-	cmp/hs	r0,r7
-	bf	1b
-	bra	rd_next
-	nop
-! rd_paintl: r2 = height, r6 = whiteness 0-7: BLUE, the vertical ramp table rd_bt (bright base -> dim tip).
+! rd_paintl: r2 = height (0..20), r6 = whiteness (0..7): pack BLUE column w0 = 0x6000 | (wh<<8) | h, w1 = 0
 rd_paintl:
-	mova	rd_bt,r0
-	mov	r0,r4
-	mov	r6,r0
-	mov	#40,r1
-	mulu.w	r1,r0
-	sts	macl,r0
-	add	r0,r4
-	mov	r11,r1
-	mov	r13,r0
-	add	r0,r0
-	add	r0,r1
-	mov	#0,r7
-1:	mov	#RD_H-1,r0
-	sub	r7,r0
-	cmp/hs	r2,r0
-	bt	2f
-	shll	r0
-	mov.w	@(r0,r4),r0
-	bra	4f
-	mov.w	r0,@r1
-2:	mov	#0,r0
-	mov.w	r0,@r1
-4:	mov.w	rb_224,r0
-	add	r0,r1
-	add	#1,r7
-	mov	#RD_H,r0
-	cmp/hs	r0,r7
-	bf	1b
-	bra	rd_next
+	tst	r2,r2
+	bt	1f
+	shll8	r6
+	or	r6,r2
+	mov.w	rl_k3,r0
+	or	r0,r2
+	mov	#0,r3
+	mov	#1,r4
+	bra	2f
 	nop
-rb_224:		.word RD_W * 2
-rb_m1:		.word 0x7BEF
-rb_m3:		.word 0x18E3
+1:	mov	#0,r2
+	mov	#0,r3
+	mov	#0,r4
+2:	mova	rl_stp,r0
+	mov.l	@r0,r1
+	add	r0,r1
+	jmp	@r1
+	mov	r4,r0
 	.p2align 2
-rd_bt:
-		.short 0x13F6, 0x0BD6, 0x0BB5, 0x0B94, 0x0B73, 0x0B53, 0x0B32, 0x0B11, 0x0AF0, 0x0ACF
-		.short 0x0AAF, 0x0A6E, 0x0A4D, 0x0A2C, 0x0A0B, 0x09EB, 0x01CA, 0x01A9, 0x0188, 0x0168
-		.short 0x2C78, 0x2C57, 0x2436, 0x23F5, 0x23D4, 0x23B3, 0x2393, 0x2352, 0x1B31, 0x1B10
-		.short 0x1AEF, 0x1ACF, 0x1A8E, 0x126D, 0x124C, 0x122B, 0x120A, 0x11CA, 0x11A9, 0x0988
-		.short 0x44F9, 0x44B8, 0x3C97, 0x3C76, 0x3C35, 0x3C14, 0x33F3, 0x33B3, 0x3392, 0x2B71
-		.short 0x2B30, 0x2B0F, 0x2AEE, 0x22AD, 0x228D, 0x226C, 0x1A2B, 0x1A0A, 0x19E9, 0x19A8
-		.short 0x5D5A, 0x5D39, 0x5CF8, 0x54D7, 0x5496, 0x4C75, 0x4C34, 0x4413, 0x43D3, 0x43B2
-		.short 0x3B91, 0x3B50, 0x332F, 0x32EE, 0x32CD, 0x2A8C, 0x2A6B, 0x222B, 0x220A, 0x21C9
-		.short 0x7DDB, 0x759A, 0x7579, 0x6D38, 0x6CF7, 0x64D6, 0x5C95, 0x5C74, 0x5433, 0x5412
-		.short 0x4BD1, 0x4B91, 0x4370, 0x432F, 0x3B0E, 0x3ACD, 0x328C, 0x326B, 0x2A2A, 0x2A09
-		.short 0x963C, 0x8E1B, 0x8DDA, 0x8599, 0x7D58, 0x7D37, 0x74F6, 0x6CB5, 0x6C94, 0x6453
-		.short 0x6412, 0x5BF1, 0x53B0, 0x536F, 0x4B4E, 0x430D, 0x42CC, 0x3A8B, 0x3A6A, 0x3229
-		.short 0xAEBD, 0xA67C, 0xA63B, 0x9DFA, 0x95D9, 0x8D98, 0x8D57, 0x8516, 0x7CD5, 0x7494
-		.short 0x7473, 0x6C32, 0x63F1, 0x5BB0, 0x5B6F, 0x534E, 0x4B0D, 0x4ACC, 0x428B, 0x3A4A
-		.short 0xC71E, 0xBEFD, 0xBEBC, 0xB67B, 0xAE3A, 0xA5F9, 0x9DB8, 0x9577, 0x9536, 0x8CF5
-		.short 0x84B4, 0x7C73, 0x7432, 0x6BF1, 0x63AF, 0x636E, 0x5B2D, 0x52EC, 0x4AAB, 0x428A
+rl_stp:		.long rd_store - rl_stp
+rl_k3:		.word 0x6000
 	.p2align 2
 
 ! V4b1: cue_pub -- r10 = tag bytes in the cue block (CUEBUF + 16): its header ('PCO2', seq, rbid, length,
@@ -7129,7 +7047,7 @@ ap_soft:
 	swap.b	r0,r0
 	mov.w	r0,@r4
 	add	#2,r4
-	add	#20,r2
+	add	#38,r2
 	mov	#109,r0
 	cmp/hs	r0,r2
 	bf	5f
@@ -7138,12 +7056,12 @@ ap_soft:
 5:	dt	r3
 	bf	4b
 	add	#6,r4			! 112 - 109 columns of padding
-	add	#20,r5
+	add	#38,r5
 	mov	#117,r0
 	cmp/hs	r0,r5
 	bf	6f
 	sub	r0,r5
-	add	#40,r6
+	add	#76,r6
 6:	dt	r7
 	bf	3b
 	mov.w	ab_len,r10
