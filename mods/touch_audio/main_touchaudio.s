@@ -392,6 +392,13 @@ l_ccepb:	.word D_CCEP
 	mov.l	r2,@(52,r1)
 	mov.l	r2,@(56,r1)		! row_waves' debounce
 	mov.l	r2,@(60,r1)
+	add	#120,r1			! zero JPU refusal state + 8-entry ring at MED+0x80..0xCF (20 words)
+	add	#8,r1
+	mov	#20,r3
+22:	mov.l	r2,@r1
+	add	#4,r1
+	dt	r3
+	bf	22b
 	mov	#1,r1
 	st	r1,D_FIRST
 	mov	#0,r1
@@ -4051,7 +4058,7 @@ rv_hit:	mov	r13,r1			! snapshot T_REQ[n] BEFORE reading want[n] (seqlock order)
 	mov.w	rv_reqo1,r0
 	add	r12,r1
 	mov.l	@(r0,r1),r2
-	mov.l	rv_rsnap,r0
+	mov.l	rv_rsnap1,r0
 	mov.l	r2,@r0
 	mov.l	@(0x10,r1),r10		! want[n]
 	mov.l	@(0x34,r1),r2		! done[n]
@@ -4115,12 +4122,22 @@ rv_reqo1:	.word 0xB0
 	.p2align 2
 rv_uiw1:	.long 0x0B54336C
 rv_medl1:	.long MED
+rv_rsnap1:	.long RAMB+0x100D4
 2:	mov.l	@(60,r1),r0
 	sub	r0,r3
 	mov	#RW_SETTLE,r0
 	cmp/hs	r0,r3
 	bf	rv_out
-	mov	#1,r4			! pick unfinished row with lowest retry[n] (fair round-robin, no starvation)
+	mov	#0,r6			! r6 = 1 while JPU is latched (skip already-shown retry>0 rows & warm-up)
+	mov.l	rv_artid,r1
+	mov.l	@(16,r1),r0		! RAMB+0x100A0 = ja_st+8 (latch)
+	cmp/eq	#1,r0
+	bf	0f
+	mov.l	@(8,r1),r0		! RAMB+0x10098 = ja_st+0 (done)
+	tst	r0,r0
+	bf	0f
+	mov	#1,r6
+0:	mov	#1,r4			! pick unfinished row with lowest retry[n] (fair round-robin, no starvation)
 	mov	#0,r13
 	mov	#-1,r5
 1:	mov	r4,r0
@@ -4134,7 +4151,11 @@ rv_medl1:	.long MED
 	bt	2f
 	add	#T_RETRY,r0
 	mov.l	@r0,r3			! retry[n]
-	cmp/hi	r3,r5			! best_retry > retry[n] (unsigned)?
+	tst	r6,r6			! while JPU latched: only process unseen rows (retry==0) so wave-only rows don't burn retries
+	bt	11f
+	tst	r3,r3
+	bf	2f
+11:	cmp/hi	r3,r5			! best_retry > retry[n] (unsigned)?
 	bf	2f
 	mov	r3,r5
 	mov	r4,r13
@@ -4145,6 +4166,8 @@ rv_medl1:	.long MED
 	bf	1b
 	tst	r13,r13
 	bf	3f
+	tst	r6,r6			! don't start background warm-up while JPU is latched
+	bf	rv_cuej
 	bsr	rv_warm			! V3rc2: every row drawn -- warm the cache with the medium's tracks
 	nop
 	bra	rv_cuej			! V4b1: every row drawn -- the loaded track's cues, then the key
@@ -4681,14 +4704,16 @@ rv_warm:
 	mov.w	@(r0,r5),r0
 	tst	r0,r0
 	bt	5f			! no such track
-	bsr	rc_slot			! cached already?
+	bsr	rc_slot			! cached already (or occupied by another live track on this medium)?
 	nop
 	mov.l	@r0,r2
-	cmp/eq	r10,r2
-	bf	6f
+	tst	r2,r2
+	bt	6f			! empty slot -> warm into it
 	mov.l	@(4,r0),r2
 	cmp/eq	r1,r2
-	bf	6f
+	bt	5f			! occupied by this medium -> never evict foreground cache entries!
+	bra	6f
+	nop
 5:	add	#1,r10
 	dt	r4
 	bf	4b
@@ -4946,7 +4971,31 @@ rc_put:
 	bsr	rv_chkreq
 	nop
 	bf	7f			! UI reassigned row n mid-copy -> leave slot invalid (@r14 == 0)
-3:	mov.l	@r15+,r1		! publish medium key + track id LAST
+3:	mov.l	rc_artid,r2		! store art_id at slot+8 and index it in the 2 KB art_idx table (when ra_ok == 1)
+	mov.l	@(4,r2),r0		! ra_ok
+	cmp/eq	#1,r0
+	bf	31f
+	mov.l	@r2,r0			! art_id
+	tst	r0,r0
+	bt	31f
+	mov.l	r0,@(8,r14)		! slot->art_id
+	mov.w	rc_mask,r2
+	and	r2,r0			! art_id & (RC_N - 1)
+	shll	r0			! byte offset into u16 art_idx
+	mov	r0,r3
+	bsr	rc_scr
+	nop
+	mov.w	rc_e,r2
+	add	r2,r0			! r0 = art_idx base
+	add	r3,r0			! r0 = &art_idx[art_id & 1023]
+	mov.w	rc_mask,r2
+	and	r10,r2
+	add	#1,r2			! slot_idx + 1 (1..1024)
+	bra	32f
+	mov.w	r2,@r0
+31:	mov	#0,r0
+	mov.l	r0,@(8,r14)
+32:	mov.l	@r15+,r1		! publish medium key + track id LAST
 	mov.l	r1,@(4,r14)
 	mov.l	r10,@r14
 	bra	8f
@@ -4969,6 +5018,8 @@ rc_alloc:
 	mov.l	rc_size,r4
 	mov.w	rc_e,r1			! V3rc2: + the warm-up scratch row (rc_scr)
 	add	r1,r4
+	mov.w	rc_aisz,r1		! + 2048 B art_idx (RC_N x u16)
+	add	r1,r4
 	mov.l	rc_malloc,r1
 	mov.l	@r8,r2
 	sts	fpscr,r3
@@ -4982,7 +5033,7 @@ rc_alloc:
 	mov	#TP_CACHE,r0
 	mov.l	r1,@(r0,r9)
 	lds.l	@r15+,pr
-! rc_flush: every entry empty + clear visible done[1..8] if table initialized. Clobbers r0-r3.
+! rc_flush: every entry empty + clear 2 KB art_idx + clear visible done[1..8] if table initialized. Clobbers r0-r3.
 rc_flush:
 	mov	#TP_CACHE,r0
 	mov.l	@(r0,r9),r1
@@ -4996,6 +5047,15 @@ rc_flush:
 	dt	r2
 	bf/s	1b
 	add	r3,r1
+	add	r3,r1			! skip rc_scr -> r1 = art_idx base (2048 B = 512 longwords)
+	mov.w	rc_aiw,r2
+11:	mov.l	r0,@r1
+	dt	r2
+	bf/s	11b
+	add	#4,r1
+	mov.l	rc_med,r1		! reset rv_warm medium so background warming resumes after same-medium flush
+	add	#92,r1
+	mov.l	r0,@r1
 2:	mov.l	rc_tab,r1
 	mov.l	@r1,r0
 	mov.l	rc_rwm,r2
@@ -5070,7 +5130,10 @@ rc_cellw:	.word 0x1180 / 4
 rc_hm:		.word 2888
 rc_tm:		.word 3704
 rc_mag:		.word 0xC138
+rc_aisz:	.word RC_N * 2
+rc_aiw:		.word RC_N / 2
 	.p2align 2
+rc_artid:	.long RAMB+0x10090
 rc_med:		.long MED
 rc_tab:		.long RAMB+0x10000
 rc_rwm:		.long 0x52575633
@@ -5685,7 +5748,10 @@ rd_blue:
 	sts	macl,r2
 	shlr8	r2
 	shlr2	r2
-	bra	rd_paintl
+	mova	rd_plp,r0
+	mov.l	@r0,r1
+	add	r0,r1
+	jmp	@r1
 	nop
 rd_paint:				! RGB PWV4: r2 = half (0..10), r3 = RGB565 colour
 	tst	r2,r2
@@ -5744,6 +5810,7 @@ rd_hfl:		.word 2890		! flags offset (u16[1445])
 rd_wof:		.word 3360		! wave offset (u16[1680])
 	.p2align 2
 rd_stp:		.long rw_stamp - rd_stp
+rd_plp:		.long rd_paintl - rd_plp
 rd_buf:		.long RAMB+0x0	! the rows' 112x20 buffers (0x1180 each)
 rd_artok:	.long RAMB+0x10094	! rw_art: the row's artwork decoded
 rd_jout:	.long 0x1C000		! the 20x20 out in TP_JBUF
@@ -5940,7 +6007,7 @@ rm_n0:
 	nop
 	mov	r14,r1			! BPM: tempo x 100 at +0x38 -> "120.0"
 	add	#0x38,r1
-	bsr	tr_rd32_t		! (R21: via the trampoline, see rt_tk)
+	bsr	kb_rd32			! (tr_rd32's copy: in bsr range)
 	nop
 	mov.l	r0,@-r15
 	mov	r0,r4
@@ -6346,20 +6413,107 @@ mp_model:	.long 0x0B53FBA4	! the model's copy (0x0B53FB50 + 0x54)
 rw_art:
 	sts.l	pr,@-r15
 	mov.l	r12,@-r15
+	mov.l	r13,@-r15
+	mov.l	r14,@-r15
 	mov.l	ra_ok,r1
 	mov	#0,r0
 	mov.l	r0,@r1
 	mov.l	ra_id,r1
 	mov.l	@r1,r0
 	tst	r0,r0
-	bt	ra_ret
-	mov.l	ra_blob,r1		! the tadec blob present (cave not erased)?
+	bf	0f
+	bra	ra_ret
+	nop
+0:	mov.l	ra_blob,r1		! the tadec blob present (cave not erased)?
 	mov.w	@r1,r0
 	extu.w	r0,r0
 	mov.w	ra_erased,r1
 	extu.w	r1,r1
 	cmp/eq	r1,r0
-	bt	ra_ret
+	bf	0f
+	bra	ra_ret
+	nop
+0:	mov	#TP_JBUF,r0		! ensure TP_JBUF allocated first (safe even if JPU latched: +0x1C000 is private)
+	mov.l	@(r0,r9),r12
+	tst	r12,r12
+	bf	ra_jok
+	mov.l	ra_size,r4
+	mov.l	ra_malloc,r1
+	mov.l	@r8,r2
+	sts	fpscr,r3
+	and	r2,r3
+	jsr	@r1
+	lds	r3,fpscr
+	tst	r0,r0
+	bf	0f
+	bra	ra_ret
+	nop
+0:	mov	r0,r12
+	mov	#TP_JBUF,r0
+	mov.l	r12,@(r0,r9)
+ra_jok:	mov.l	ra_nobox,r1		! ar_load needs the 109x117 big image -> skip 38x38 thumbnail cache
+	mov.l	@r1,r0
+	cmp/eq	#1,r0
+	bt	ra_lchk
+	mov	#TP_CACHE,r0		! 2 KB artwork-ID dedup cache (reuses 38x38 thumbnail from existing rc_slot)
+	mov.l	@(r0,r9),r2
+	mov	#1,r0
+	cmp/hi	r0,r2
+	bf	ra_lchk
+	mov.l	ra_id,r1
+	mov.l	@r1,r13			! r13 = wanted art_id
+	mov.w	ra_amask,r0
+	and	r13,r0
+	shll	r0			! byte offset into art_idx
+	mov.l	ra_aioff,r1
+	add	r2,r1			! r1 = art_idx base
+	mov.w	@(r0,r1),r0
+	extu.w	r0,r0			! idx = slot_idx + 1 (1..1024)
+	tst	r0,r0
+	bt	ra_lchk
+	add	#-1,r0
+	mov.w	ra_amask,r1
+	cmp/hi	r1,r0
+	bt	ra_lchk
+	mov.w	ra_rce,r1
+	mulu.w	r1,r0
+	sts	macl,r0
+	add	r2,r0			! r0 = slot base
+	mov.l	@r0,r1			! slot->track_id != 0
+	tst	r1,r1
+	bt	ra_lchk
+	mov.l	ra_med,r1
+	mov.l	@r1,r1			! current MED+0
+	mov.l	@(4,r0),r2
+	cmp/eq	r1,r2			! same medium?
+	bf	ra_lchk
+	mov.l	@(8,r0),r2
+	cmp/eq	r13,r2			! exact art_id match?
+	bf	ra_lchk
+	mov	r0,r4
+	add	#16,r4			! r4 = slot cell base (38x38 RGB565 at +0..+2887)
+	mov.w	ra_hm,r0
+	mov.w	@(r0,r4),r1
+	extu.w	r1,r1
+	mov.w	ra_mag,r2
+	extu.w	r2,r2
+	cmp/eq	r2,r1			! cell magic 0xC138?
+	bf	ra_lchk
+	add	#2,r0
+	mov.w	@(r0,r4),r0
+	tst	#1,r0			! has_art bit 0 set?
+	bt	ra_lchk
+	mov.l	ra_jout,r5		! CACHE HIT: copy 2888 B (722 longwords) straight to TP_JBUF+0x1C000
+	add	r12,r5
+	mov.w	ra_thw,r6		! 722
+ra_thc:	mov.l	@r4+,r0
+	mov.l	r0,@r5
+	dt	r6
+	bf/s	ra_thc
+	add	#4,r5
+	bra	ra_hw
+	nop
+ra_lchk:
 	mov.l	ra_jst,r1		! check timed-out JPU latch BEFORE reading into TP_JBUF!
 	mov.l	@(8,r1),r0
 	cmp/eq	#1,r0
@@ -6371,25 +6525,14 @@ rw_art:
 	mov	#-1,r0
 	bra	ra_ret
 	mov.l	r0,@r1
-01:	mov	#0,r0			! late JPU answer landed: clear latch and proceed
+01:	mov.l	@(4,r1),r2		! late JPU answer landed: if refused (done != seq), record (ja_lid, ja_lmed)
+	cmp/eq	r2,r0
+	bt	02f
+	bsr	ja_recbad
+	nop
+02:	mov	#0,r0			! clear latch and proceed
 	mov.l	r0,@(8,r1)
-0:	mov	#TP_JBUF,r0		! the buffers, once
-	mov.l	@(r0,r9),r12
-	tst	r12,r12
-	bf	1f
-	mov.l	ra_size,r4
-	mov.l	ra_malloc,r1
-	mov.l	@r8,r2
-	sts	fpscr,r3
-	and	r2,r3
-	jsr	@r1
-	lds	r3,fpscr
-	tst	r0,r0
-	bt	ra_ret
-	mov	r0,r12
-	mov	#TP_JBUF,r0
-	mov.l	r12,@(r0,r9)
-1:	ld	r6,D_BUF		! the path, wide, into B_APATH (free here)
+0:	ld	r6,D_BUF		! the path, wide, into B_APATH (free here)
 	mov.w	ra_bap,r0
 	add	r0,r6
 	mov.l	r6,@-r15
@@ -6430,21 +6573,59 @@ rw_art:
 	fw	D_FOPEN
 	tst	r0,r0
 	bt	ra_ret
-	mov.l	r0,@-r15		! (handle)
-	mov	r12,r4			! the file -> TP_JBUF (16 KB at most)
-	mov	#1,r5
+	mov	r0,r14			! r14 = fp; loop D_FREAD to EOF (up to 16 KB: NFS returns <= 8 KB/call!)
+	mov	#0,r13			! r13 = total bytes read
+ra_rdlp:
 	mov.w	ra_16k,r6
-	mov	r0,r7
+	sub	r13,r6			! remaining = 0x4000 - total
+	cmp/pl	r6
+	bf	ra_rdend
+	mov	r12,r4
+	add	r13,r4			! dst = TP_JBUF + total
+	mov	#1,r5
+	mov	r14,r7
 	fw	D_FREAD
-	mov	r0,r5
-	mov.l	@r15+,r4
-	mov.l	r5,@-r15		! (length)
+	cmp/pz	r0			! negative I/O error -> discard partial read and close
+	bt	ra_rdok
+	bra	ra_rdend
+	mov	#0,r13
+ra_rdok:
+	tst	r0,r0			! 0 = clean EOF
+	bt	ra_rdend
+	mov.w	ra_16k,r6		! clamp r0 <= remaining against any oversized backend return
+	sub	r13,r6
+	cmp/hi	r6,r0
+	bf	1f
+	mov	r6,r0
+1:	add	r0,r13
+	bra	ra_rdlp
+	nop
+ra_rdend:
+	mov	r14,r4
 	fw	D_FCLOSE
-	mov.l	@r15+,r5
+	mov	r13,r5			! total length
 	cmp/pl	r5
 	bf	ra_ret
 	mov.l	ra_len,r1		! D4: the stock hardware JPEG path (JPU + VEU, run inside JpegMgrTask) first
 	mov.l	r5,@r1
+	mov.l	ra_jbad,r1		! if (art_id, *MED) is in the 8-entry JPU-refused ring, go straight to software
+	add	#16,r1
+	mov.l	ra_id,r2
+	mov.l	@r2,r4			! r4 = wanted art_id
+	mov.l	ra_med,r2
+	mov.l	@r2,r5			! r5 = current *MED
+	mov	#8,r3
+ra_bchk:
+	mov.l	@r1,r0
+	cmp/eq	r4,r0
+	bf	ra_bnx
+	mov.l	@(4,r1),r0
+	cmp/eq	r5,r0
+	bt	1f
+ra_bnx:	add	#8,r1
+	dt	r3
+	bf	ra_bchk
+ra_tryhw:
 	bsr	ja_req
 	nop
 	tst	r0,r0
@@ -6470,18 +6651,28 @@ rw_art:
 ra_hw:	mov.l	ra_ok,r1
 	mov	#1,r0
 	mov.l	r0,@r1
-ra_ret:	mov.l	@r15+,r12
+ra_ret:	mov.l	@r15+,r14
+	mov.l	@r15+,r13
+	mov.l	@r15+,r12
 	lds.l	@r15+,pr
 	rts
 	nop
 ra_erased:	.word 0xFFFF
 ra_bap:		.word B_APATH
 ra_16k:		.word 0x4000
+ra_amask:	.word RC_N - 1
+ra_rce:		.word RC_E
+ra_hm:		.word 2888
+ra_mag:		.word 0xC138
+ra_thw:		.word 2888 / 4
 	.p2align 2
 ra_id:		.long RAMB+0x10090	! the row's artwork id (rw_meta)
 ra_med:		.long MED
 ra_ok:		.long RAMB+0x10094
-ra_jst:		.long RAMB+0x10098	! ja_req state (+0 done, +8 latch)
+ra_jst:		.long RAMB+0x10098	! ja_req state (+0 done, +4 seq, +8 latch)
+ra_jbad:	.long RAMB+0x1F780	! +0 ja_lid, +4 ja_lmed, +8 ja_bidx, +16..+79 8x(art_id,med) ring
+ra_nobox:	.long RAMB+0x100AC	! 1 = ar_load wants 109x117 big image
+ra_aioff:	.long RC_N * RC_E + RC_E ! offset of 2 KB art_idx inside TP_CACHE
 ra_blob:	.long TADEC	! tadec
 ra_entry:	.long TADEC+0x14	! tadec_jpeg
 ra_malloc:	.long 0x08344A9C
@@ -6627,11 +6818,20 @@ ja_req:
 	cmp/eq	#1,r0
 	bf	0f
 	mov.l	@r10,r0			! V4n24: latched = the timed-out request is still out; its late answer
-	tst	r0,r0			! (done != 0) re-opens the JPU path (was: off for the rest of the boot,
-	bt	ja_busy			! so the loaded track's big artwork never came back after one slow decode)
-	mov	#0,r0
+	tst	r0,r0			! (done != 0) re-opens the JPU path
+	bt	ja_busy
+	mov.l	@(4,r10),r1		! if late answer was a refusal (done != seq), record (ja_lid, ja_lmed)
+	cmp/eq	r1,r0
+	bt	00f
+	bsr	ja_recbad
+	nop
+00:	mov	#0,r0
 	mov.l	r0,@(8,r10)
-0:	mov.l	ja_ctx,r1
+0:	bsr	ja_chkfmt		! pre-flight JPEG marker check: route progressive/gray/CMYK/truncated straight to software!
+	nop
+	tst	r0,r0
+	bt	ja_fail
+	mov.l	ja_ctx,r1
 	mov.l	@(4,r1),r14		! JpegMgrTask's mailbox id
 	tst	r14,r14
 	bt	ja_fail
@@ -6675,6 +6875,13 @@ ja_req:
 	mov.l	r1,@(0x30,r11)
 	mov	#0,r1
 	mov.l	r1,@r10
+	mov.l	ja_jbad,r1		! snapshot (art_id, *MED) submitted to JPU (for refusal tracking)
+	mov.l	ja_idw,r2
+	mov.l	@r2,r0
+	mov.l	r0,@r1			! +0 ja_lid
+	mov.l	ja_medp,r2
+	mov.l	@r2,r0
+	mov.l	r0,@(4,r1)		! +4 ja_lmed
 	mov	r14,r4			! snd_mbx(mailbox, msg)
 	mov	r11,r5
 	mov.l	ja_snd,r1
@@ -6708,8 +6915,12 @@ ja_req:
 	nop
 2:	mov.l	@(4,r10),r1		! done == seq? (-1: the JPU refused the image)
 	cmp/eq	r1,r0
-	bf	ja_fail
-	mov.l	ja_nobox,r1		! ar_load only uses the 109x117 big image: skip ja_box when set
+	bt	21f
+	bsr	ja_recbad		! record refused (ja_lid, ja_lmed) so it routes straight to software
+	nop
+	bra	ja_fail
+	nop
+21:	mov.l	ja_nobox,r1		! ar_load only uses the 109x117 big image: skip ja_box when set
 	mov.l	@r1,r0
 	cmp/eq	#1,r0
 	bt	3f
@@ -6749,6 +6960,246 @@ ja_freef:	.long	0x08344B42
 ja_type:	.long	0x0000A27A
 ja_jok:		.long	RAMB+0x100A8	! G2: 1 = ja_req left a big image
 ja_nobox:	.long	RAMB+0x100AC	! 1 = skip ja_box (ar_load only needs big)
+ja_jbad:	.long	RAMB+0x1F780	! +0 ja_lid, +4 ja_lmed, +8 ja_bidx, +16..+79 8x(art_id,med) ring
+ja_idw:		.long	RAMB+0x10090	! current art_id
+ja_medp:	.long	MED
+
+! ja_recbad: record last JPU-submitted (ja_lid, ja_lmed) into 8-entry refusal ring at RAMB+0x1F790.
+! Preserves r1 and r8-r14; clobbers r0, r2-r5.
+ja_recbad:
+	mov.l	jb_bad,r4
+	mov.l	@r4,r2			! r2 = submitted art_id (ja_lid)
+	tst	r2,r2
+	bt	9f
+	mov.l	@(4,r4),r3		! r3 = submitted medium key (ja_lmed)
+	tst	r3,r3
+	bt	9f
+	mov.l	@(8,r4),r0		! r0 = ja_bidx
+	and	#7,r0
+	mov	r0,r5			! r5 = slot (0..7)
+	add	#1,r0
+	and	#7,r0
+	mov.l	r0,@(8,r4)
+	shll2	r5
+	shll	r5			! r5 = slot * 8
+	add	#16,r4			! r4 = ring base
+	add	r5,r4
+	mov.l	r2,@r4
+	mov.l	r3,@(4,r4)
+9:	rts
+	nop
+	.p2align 2
+jb_bad:		.long	RAMB+0x1F780
+
+! ja_chkfmt: pre-flight check on TP_JBUF (r12), length at ja_lenp.
+! Returns r0 = 1 iff baseline SOF0, 8-bit, 3-component (Y in {1x1, 2x1, 2x2}, Cb/Cr 1x1),
+! 1..2048 dims, length 16..0x3FFF, SOI at 0, and EOI (FF D9) within the last 16 bytes.
+! Returns r0 = 0 otherwise (caller falls through straight to fast tadec_jpeg, avoiding 1500 ms JPU stalls).
+! Clobbers r0-r7; preserves r8-r14.
+ja_chkfmt:
+	mov.l	jc_lenp,r1
+	mov.l	@r1,r5			! r5 = len
+	mov	#-1,r7
+	extu.b	r7,r7			! r7 = 0x000000FF (SH-4 cmp/eq #imm8 sign-extends!)
+	mov	#16,r0
+	cmp/hs	r0,r5
+	bf	jc_no1
+	mov.w	jc_16k,r0		! must be < 0x4000 (reject truncated >=16 KB files)
+	cmp/hs	r0,r5
+	bt	jc_no1
+	mov.b	@r12,r0			! SOI: FF D8
+	extu.b	r0,r0
+	cmp/eq	r7,r0
+	bf	jc_no1
+	mov.b	@(1,r12),r0
+	extu.b	r0,r0
+	mov	#0xD8,r1
+	extu.b	r1,r1
+	cmp/eq	r1,r0
+	bf	jc_no1
+	mov	r5,r2			! scan last 16 bytes for EOI (FF D9)
+	add	#-2,r2			! r2 = len - 2
+	mov	r5,r3
+	add	#-16,r3			! r3 = max(2, len - 16)
+	mov	#2,r0
+	cmp/gt	r0,r3
+	bt	1f
+	mov	#2,r3
+1:	mov	r12,r4
+	add	r2,r4
+	mov.b	@r4,r0
+	extu.b	r0,r0
+	cmp/eq	r7,r0
+	bf	2f
+	mov.b	@(1,r4),r0
+	extu.b	r0,r0
+	mov	#0xD9,r1
+	extu.b	r1,r1
+	cmp/eq	r1,r0
+	bt	jc_walk
+2:	add	#-1,r2
+	cmp/hs	r3,r2
+	bt	1b
+jc_no1:	rts
+	mov	#0,r0
+jc_walk:
+	mov	#2,r2			! r2 = offset i = 2
+	mov	#64,r6			! bounded to 64 markers
+jc_ml:	cmp/hs	r5,r2			! i < len?
+	bt	jc_no2
+	mov	r12,r4
+	add	r2,r4
+	mov.b	@r4,r0
+	extu.b	r0,r0
+	cmp/eq	r7,r0
+	bf	jc_no2
+jc_ff:	add	#1,r2			! skip 0xFF fill bytes
+	cmp/hs	r5,r2
+	bt	jc_no2
+	mov	r12,r4
+	add	r2,r4
+	mov.b	@r4,r0
+	extu.b	r0,r0
+	cmp/eq	r7,r0
+	bt	jc_ff
+	tst	r0,r0			! 0x00 is byte-stuffing, never a marker before SOS
+	bt	jc_no2
+	add	#1,r2			! r2 now points right after marker byte r0
+	mov	#0xC0,r1		! SOF0?
+	extu.b	r1,r1
+	cmp/eq	r1,r0
+	bt	jc_sof0
+	mov	#0xD8,r1		! standalone: SOI (D8), TEM (01), RST0..7 (D0..D7)
+	extu.b	r1,r1
+	cmp/eq	r1,r0
+	bt	jc_nxt
+	cmp/eq	#1,r0
+	bt	jc_nxt
+	mov	#0xD0,r1
+	extu.b	r1,r1
+	mov	r0,r3
+	sub	r1,r3
+	mov	#8,r1
+	cmp/hs	r1,r3
+	bf	jc_nxt
+	mov	#0xD9,r1		! EOI / SOS before SOF0 -> reject
+	extu.b	r1,r1
+	cmp/eq	r1,r0
+	bt	jc_no2
+	mov	#0xDA,r1
+	extu.b	r1,r1
+	cmp/eq	r1,r0
+	bt	jc_no2
+	mov	#0xC1,r1		! reject non-baseline SOF1..15 (C1..CF except C4 DHT, C8, CC DAC)
+	extu.b	r1,r1
+	mov	r0,r3
+	sub	r1,r3
+	mov	#15,r1
+	cmp/hs	r1,r3
+	bt	jc_skip
+	mov	#0xC4,r1		! DHT allowed
+	extu.b	r1,r1
+	cmp/eq	r1,r0
+	bt	jc_skip
+	bra	jc_no2			! progressive SOF2 / lossless / arith / etc. -> software!
+	nop
+jc_skip:
+	mov	r2,r0			! need i + 2 <= len for 2-byte big-endian seg_len
+	add	#2,r0
+	cmp/hi	r5,r0
+	bt	jc_no2
+	mov	r12,r4
+	add	r2,r4
+	mov.b	@r4,r0
+	extu.b	r0,r0
+	shll8	r0
+	mov	r0,r1
+	mov.b	@(1,r4),r0
+	extu.b	r0,r0
+	or	r1,r0			! r0 = seg_len
+	mov	#2,r1
+	cmp/hs	r1,r0
+	bf	jc_no2
+	add	r0,r2			! i += seg_len
+	cmp/hi	r5,r2			! i <= len?
+	bt	jc_no2
+jc_nxt:	dt	r6
+	bf	jc_ml
+jc_no2:	rts
+	mov	#0,r0
+jc_sof0:
+	mov	r2,r0			! need i + 17 <= len (seg_len==17 for 3 components)
+	add	#17,r0
+	cmp/hi	r5,r0
+	bt	jc_no
+	mov	r12,r4
+	add	r2,r4
+	mov.b	@r4,r0
+	extu.b	r0,r0
+	shll8	r0
+	mov	r0,r1
+	mov.b	@(1,r4),r0
+	extu.b	r0,r0
+	or	r1,r0
+	cmp/eq	#17,r0			! seg_len == 17?
+	bf	jc_no
+	mov.b	@(2,r4),r0
+	extu.b	r0,r0
+	cmp/eq	#8,r0			! precision == 8-bit?
+	bf	jc_no
+	mov.b	@(3,r4),r0		! H = (b3 << 8) | b4, 1..2048
+	extu.b	r0,r0
+	shll8	r0
+	mov	r0,r1
+	mov.b	@(4,r4),r0
+	extu.b	r0,r0
+	or	r1,r0
+	tst	r0,r0
+	bt	jc_no
+	mov.w	jc_2048,r1
+	cmp/hi	r1,r0
+	bt	jc_no
+	mov.b	@(5,r4),r0		! W = (b5 << 8) | b6, 1..2048
+	extu.b	r0,r0
+	shll8	r0
+	mov	r0,r1
+	mov.b	@(6,r4),r0
+	extu.b	r0,r0
+	or	r1,r0
+	tst	r0,r0
+	bt	jc_no
+	mov.w	jc_2048,r1
+	cmp/hi	r1,r0
+	bt	jc_no
+	mov.b	@(7,r4),r0
+	extu.b	r0,r0
+	cmp/eq	#3,r0			! Nf == 3 components (YCbCr, rejects gray/CMYK)?
+	bf	jc_no
+	mov.b	@(12,r4),r0		! comp 1 (Cb) sampling == 0x11?
+	extu.b	r0,r0
+	cmp/eq	#0x11,r0
+	bf	jc_no
+	mov.b	@(15,r4),r0		! comp 2 (Cr) sampling == 0x11?
+	extu.b	r0,r0
+	cmp/eq	#0x11,r0
+	bf	jc_no
+	mov.b	@(9,r4),r0		! comp 0 (Y) sampling in {0x11, 0x21, 0x22}?
+	extu.b	r0,r0
+	cmp/eq	#0x11,r0
+	bt	jc_yes
+	cmp/eq	#0x21,r0
+	bt	jc_yes
+	cmp/eq	#0x22,r0
+	bt	jc_yes
+jc_no:	rts
+	mov	#0,r0
+jc_yes:	rts
+	mov	#1,r0
+	.p2align 1
+jc_16k:		.word	0x4000
+jc_2048:	.word	2048
+	.p2align 2
+jc_lenp:	.long	RAMB+0x100A4
 
 ! ja_box: the 109 x 117 RGB565 big image (stride 0xE0, behind the 16-aligned small one) -> 38x38 box average at
 ! +0x1C000 of the buffer (r12), using precomputed 39-byte boundary tables (zero bx_sc calls). Keeps r8-r14 (r12 in).
@@ -7970,7 +8421,7 @@ rc_x:	mova	rq_mk,r0
 	jmp	@r1			! rv_mkey
 	nop
 	.p2align 2
-rq_1s:		.word 100
+rq_1s:		.word 1000
 	.p2align 2
 rq_boot:	.long 0x0A35DF3C
 rq_ctl:		.long RAMB+0x15010

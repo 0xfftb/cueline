@@ -767,7 +767,15 @@ static void *j_realloc(void *p, size_t sz)
 	if (q) memcpy(q, p, old);
 	return q;
 }
-static void j_free(void *p) { (void)p; }
+static void j_free(void *p)
+{
+	if (!p || !jarena) return;
+	unsigned char *base = (unsigned char *)p - 16;
+	if (base < jarena || base + 16 > jarena + jused) return;
+	size_t sz = *(size_t *)base;
+	if (base + sz + 16 == jarena + jused)
+		jused = (size_t)(base - jarena);
+}
 #define STBI_ONLY_JPEG
 #define STBI_NO_STDIO
 #define STBI_NO_SIMD

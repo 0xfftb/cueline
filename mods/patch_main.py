@@ -1117,6 +1117,16 @@ def check_free(data, lo, hi, what):
 #   0x8801 cmp/eq #1,r0          -> 0x2008 tst r0,r0
 #   0x8B37 bf <clear>            -> 0x8937 bt <clear>
 MAIN_POKES = {
+    # jpudatabound (Ver2.38): stock Jpeg_DecodeThumbs (0x082C260E) data-wait timeout/error branches at
+    # 0x082C27E2 / 0x082C27F0 jump to 0x082C28F2, skipping the 3-try retry counter at 0x082C28E6 and
+    # retrying forever on a truncated/corrupt scan. Point both branches to 0x082C28E6 (-12 bytes -> -6 words).
+    'jpudatabound': dict(
+        what='Jpeg_DecodeThumbs: bound data-phase JPU retries to 3 (0x082C27E2/F0 -> 0x082C28E6)',
+        find=bytes([0xCE, 0x88, 0x02, 0x8F, 0x04, 0x7F, 0x86, 0xA0, 0x09, 0x00,
+                    0x68, 0x26, 0x04, 0x8B, 0xF2, 0x60, 0x04, 0x88, 0x01, 0x8B, 0x7F, 0xA0, 0x09, 0x00]),
+        repl=bytes([0xCE, 0x88, 0x02, 0x8F, 0x04, 0x7F, 0x80, 0xA0, 0x09, 0x00,
+                    0x68, 0x26, 0x04, 0x8B, 0xF2, 0x60, 0x04, 0x88, 0x01, 0x8B, 0x79, 0xA0, 0x09, 0x00]),
+    ),
     # m4agate (rides with tadecm4a/tadecm4ao2): touch_audio's ow_codec refuses an
     # export row of file type 4 (M4A) before calling tadec_open (dr_mp3 would scan
     # the whole file for a sync). With the M4A blob tadec_open recognises 'ftyp'
@@ -1155,6 +1165,8 @@ def apply_main_pokes(data, names):
     want = set()
     if 'rowwave' in names or 'rowwaveb' in names:
         want.add('rowgraypack')
+    if 'touchaudio' in names:
+        want.add('jpudatabound')
     if 'wave3detail' in names:
         want.add('rgbdetail')
     if any(n in names for n in TADEC_M4A):
