@@ -89,26 +89,17 @@ rw_ex0:	bra	rw_ret
 	mov.l	@r4,r0
 	cmp/eq	#3,r0
 	bt	7f
-	mov.l	@(4,r1),r6		! active list side from DBctx + 4 (0..7, same as stock 0x082574E8)
+	mov.l	@(4,r1),r6		! active source medium from DBctx + 4 (0=LINK, 1=USB, 2=SD, 3=disc, 4=dev; stock 0x082574E8)
 	mov.l	rw_cache,r0
-	add	r0,r1			! r1 = DBctx + 0x124E0 (side 0 cache: count, then rows)
+	add	r0,r1			! r1 = DBctx + 0x124E0 (cache array base)
 	mov	#7,r0
-	cmp/hi	r0,r6			! active side in 0..7?
-	bt	4f
+	cmp/hi	r0,r6			! active slot in 0..7?
+	bt	rw_unk
 	mov.w	rw_acc1,r0
 	mulu.w	r0,r6
-	sts	macl,r6			! r6 = active_side * 0xACC
-	add	r6,r1			! r1 = active side cache
-	bsr	rw_tmatch		! T = active side matches (up to 4 UTF-16 chars)
-	nop
-	bt	6f
-	sub	r6,r1			! restore r1 = side 0 cache for fallback
-4:	bsr	rw_tmatch		! fallback: side 0 cache
-	nop
-	bt	6f
-	mov.w	rw_acc1,r0
-	add	r0,r1			! fallback: side 1 cache
-	bsr	rw_tmatch
+	sts	macl,r6			! r6 = active_slot * 0xACC
+	add	r6,r1			! r1 = active medium's row cache
+	bsr	rw_tmatch		! T = active cache matches slot 1 (up to 4 UTF-16 chars)
 	nop
 	bt	6f
 	bra	rw_unk
