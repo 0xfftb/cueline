@@ -167,15 +167,9 @@ rw_row:
 	mov.l	@(T_CNT,r7),r0		! beyond the cache
 	cmp/gt	r0,r4
 	bt	rw_none
-	mov.b	@(4,r6),r0		! a track row? accept the track-status icon
-	extu.b	r0,r0			! codes: 0x2F plain, 0x5A loaded (green ▶),
-	cmp/eq	#0x2f,r0		! 0x5B/0x60 other-player/history. (The green
-	bt	rw_icokb		! mark is a separate GUI glyph: keeping the
-	cmp/eq	#0x5a,r0		! wave coloured on these does not touch it.)
-	bt	rw_icokb
-	cmp/eq	#0x5b,r0
-	bt	rw_icokb
-	cmp/eq	#0x60,r0
+	mov.b	@(4,r6),r0		! a track row? accept all 10 stock FUN_0828041A track icon
+	bsr	rw_trkid		! codes (0x04 plain auto-load off, 0x2F auto-load on, 0x5A
+	extu.b	r0,r0			! loaded here, 0x5B/0x60 other deck, 0x0C/0x31/0x5C/0x5D/0x61)
 	bf	rw_none
 rw_icokb:
 	mov.l	@r6,r6			! r6 = track id
@@ -483,3 +477,29 @@ rw_magic:	.long 0x52575633	! "RWV3"
 rw_kill:	.long RAMB+0x1F7F0
 rw_nomo:	.long 0x4F4D4F4E	! "NOMO": mods off
 rw_meta:	.long RAMB+0x10100	! the rows' right-hand texts (main_touchaudio.s)
+
+	.p2align 1
+! rw_trkid: T = 1 iff r0 (extu.b of DBctx row+4) is one of stock FUN_0828041A's
+! 10 ordinary rekordbox track icon codes (omits unverified 0x65 family). Preserves r1..r14.
+rw_trkid:
+	cmp/eq	#0x04,r0
+	bt	1f
+	cmp/eq	#0x2f,r0
+	bt	1f
+	cmp/eq	#0x5a,r0
+	bt	1f
+	cmp/eq	#0x5b,r0
+	bt	1f
+	cmp/eq	#0x60,r0
+	bt	1f
+	cmp/eq	#0x0c,r0
+	bt	1f
+	cmp/eq	#0x31,r0
+	bt	1f
+	cmp/eq	#0x5c,r0
+	bt	1f
+	cmp/eq	#0x5d,r0
+	bt	1f
+	cmp/eq	#0x61,r0
+1:	rts
+	nop

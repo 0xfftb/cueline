@@ -2739,8 +2739,8 @@ static int fb_ckn, fb_kn;
 static void meta_split(const volatile u8 *m, int mn, int *b0, int *bn, int *k0, int *kn);
 static void fb_browse_row(const volatile u8 *sl)	/* browse(): every visible row; keeps the cursor track row's title + key */
 {
-	u32 id = u16be(sl + 0x14), i, n = u16be(sl + 0x28);
-	if (n && (u32be(sl + 0x0C) & 8) && (id == 0x2F || id == 0x5A)) {	/* a track row (0x5A: loaded here) */
+	u32 flags = u32be(sl + 0x0C), i, n = u16be(sl + 0x28);
+	if (n && (flags & 8) && (flags & 0x10)) {	/* cursor track row (all track icons incl. 0x04 / 0x2F / 0x5A / dimmed) */
 		const volatile u8 *m = sl + 0x2A + 0x1A0;
 		int mn = 0, b0, bn, k0, kn;
 		if (n > 64)
@@ -6342,7 +6342,7 @@ static void track_row(int sid, int k, int y, int h, int x1, u32 sid1, int unfocu
 		x = RAIL_W + 12;
 	if (id == 0x34)
 		x += icon_id(0x0F, x, y + h / 2, C_GREEN, bg) + 6;
-	else if (id == 0x2F || id == 0x5A || id == 0x31 || id == 0x3C) {
+	else if ((flags & 0x10) || id == 0x2F || id == 0x5A || id == 0x31 || id == 0x3C) {
 		icon_scaled(V2A_TITLE_TRACK, x, y + h / 2 - 9, 12, 18,
 			    id == 0x5A ? C_GREEN : pl_seen(row_th(sl)) ? (cursor ? C_PLAYED_CUR : C_PLAYED) : C_WHITE, bg);
 		x += 18;

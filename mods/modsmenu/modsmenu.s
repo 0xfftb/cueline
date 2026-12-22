@@ -1922,15 +1922,9 @@ va_rows0:				! a list row: move the cursor to it; on the cursor row,
 	nop
 	bra	va_out
 	nop
-6:	mov.l	@(0x14,r3),r0		! the cursor row: a track stays (the 3000 loads with the
-	cmp/eq	#0x2F,r0		! knob or its LOAD button), anything else opens
-	bt	5f
-	cmp/eq	#0x5A,r0
-	bt	5f
-	cmp/eq	#0x5B,r0
-	bt	5f
-	cmp/eq	#0x60,r0
-	bt	5f
+6:	mov.b	@(0x0c,r3),r0		! the cursor row: S+0x0C bit 0x10 = track (all icons incl. 0x04 & dimmed);
+	tst	#0x10,r0		! tracks stay for knob / LOAD button, anything else opens
+	bf	5f
 4:	mov.l	vt_push,r2
 	bra	va_key2
 	nop
