@@ -479,8 +479,8 @@ rw_nomo:	.long 0x4F4D4F4E	! "NOMO": mods off
 rw_meta:	.long RAMB+0x10100	! the rows' right-hand texts (main_touchaudio.s)
 
 	.p2align 1
-! rw_trkid: T = 1 iff r0 (extu.b of DBctx row+4) is one of stock FUN_0828041A's
-! 10 ordinary rekordbox track icon codes (omits unverified 0x65 family). Preserves r1..r14.
+! rw_trkid: T = 1 iff r0 (extu.b of DBctx row+4) is one of stock FUN_084C958C's
+! 18 rekordbox track icon codes (FUN_0828041A + FUN_0828056E). Preserves r1..r14.
 rw_trkid:
 	cmp/eq	#0x04,r0
 	bt	1f
@@ -501,5 +501,21 @@ rw_trkid:
 	cmp/eq	#0x5d,r0
 	bt	1f
 	cmp/eq	#0x61,r0
+	bt	1f
+	cmp/eq	#0x65,r0
+	bt	1f
+	cmp/eq	#0x66,r0
+	bt	1f
+	cmp/eq	#0x68,r0
+	bt	1f
+	cmp/eq	#0x69,r0
+	bt	1f
+	cmp/eq	#0x6b,r0
+	bt	1f
+	cmp/eq	#0x6c,r0
+	bt	1f
+	cmp/eq	#0x6e,r0
+	bt	1f
+	cmp/eq	#0x6f,r0
 1:	rts
 	nop

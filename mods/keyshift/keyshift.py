@@ -39,6 +39,8 @@ BJ_P32_LITS, BJ_P32_STOCK = (0x0844DAE0, 0x0844DB78, 0x0844E204), 0x084E15C8  # 
 BJ_M16_LITS, BJ_M16_STOCK = (0x0844DB84, 0x0844E210), 0x084E1604              # DELETE -> -16 beats
 BJ_P16_LITS, BJ_P16_STOCK = (0x0844DB88, 0x0844E214), 0x084E15F0              # MEMORY -> +16 beats
 BJ_CLR_LIT, BJ_CLR_STOCK = 0x084ED9F0, 0x084E19C0                             # touch_event 0..13 clear guard
+BJ_AVAIL_LIT, BJ_AVAIL_STOCK = 0x084418D8, 0x08429BB0                         # FUN_B buffer-avail wrapper (hold-to-wait)
+BJ_TICK_LIT, BJ_TICK_STOCK = 0x084485E4, 0x084423B4                           # player task periodic tick (hold-to-wait retry)
 WHAT = ('KEY SHIFT: Key Shift engine (DSP pitch shifter, -12..+12) + our UTILITY / panel / '
         'rekordbox-key front end (ks layout)')
 
@@ -80,7 +82,7 @@ def apply(data, own=False):
             + [(a, HC_STOCK) for a in HC_LITS] + [(HCL_LIT, HCL_STOCK), (KX_LIT, KX_STOCK)] \
             + [(a, BJ_M32_STOCK) for a in BJ_M32_LITS] + [(a, BJ_P32_STOCK) for a in BJ_P32_LITS] \
             + [(a, BJ_M16_STOCK) for a in BJ_M16_LITS] + [(a, BJ_P16_STOCK) for a in BJ_P16_LITS] \
-            + [(BJ_CLR_LIT, BJ_CLR_STOCK)]:
+            + [(BJ_CLR_LIT, BJ_CLR_STOCK), (BJ_AVAIL_LIT, BJ_AVAIL_STOCK), (BJ_TICK_LIT, BJ_TICK_STOCK)]:
         if u32(lit) != want:
             raise SystemExit('keyshift: literal %#x holds %#x, not %#x' % (lit, u32(lit), want))
     n = 0
@@ -112,6 +114,8 @@ def apply(data, own=False):
     for a in BJ_P16_LITS:
         struct.pack_into('<I', out, o(a), syms['bj_p16'])
     struct.pack_into('<I', out, o(BJ_CLR_LIT), syms['bj_clr'])
+    struct.pack_into('<I', out, o(BJ_AVAIL_LIT), syms['bj_avail'])
+    struct.pack_into('<I', out, o(BJ_TICK_LIT), syms['bj_tick'])
     print('patch_main: keyshift: %s engine (%d bytes: DSP table 0x08130000, loader, DJcont '
           'wrapper 0x08122000) + front end %d bytes at %#x; DJcont %#x / rekordbox key %s / lamp %#x '
           'literals -> our gate / setter / lamp'
@@ -136,6 +140,8 @@ def check(img):
            (all(u32(a) == syms['bj_m16'] for a in BJ_M16_LITS), 'beatjump: DELETE literals -> %#x (-16)' % syms['bj_m16']),
            (all(u32(a) == syms['bj_p16'] for a in BJ_P16_LITS), 'beatjump: MEMORY literals -> %#x (+16)' % syms['bj_p16']),
            (u32(BJ_CLR_LIT) == syms['bj_clr'], 'beatjump: touch clear guard -> %#x' % syms['bj_clr']),
+           (u32(BJ_AVAIL_LIT) == syms['bj_avail'], 'beatjump: buffer-avail hook -> %#x' % syms['bj_avail']),
+           (u32(BJ_TICK_LIT) == syms['bj_tick'], 'beatjump: hold-to-wait tick -> %#x' % syms['bj_tick']),
            (img[KSB + 44 - MBASE:KSB + 48 - MBASE] == b'TFSK', 'keyshift: front end at %#x' % KSB),
            (u32(0x0832691C) == 0xA8130000, 'keyshift: DSP loader reads the table at 0x08130000')]
     return res

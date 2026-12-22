@@ -1115,9 +1115,19 @@ ca_scan:
 	mov	#0,r3			! r3 = the flags
 	mov.l	@(D_TICK,r8),r0
 	mov.l	@r0,r5			! r5 = now
-	mov.l	ca_own,r0
-	mov.b	@r0,r0
-	extu.b	r0,r6			! r6 = our player number
+	mov.l	ca_own,r6		! stock 0x08401B38 effective player (handles PLAYER No. = AUTO)
+	mov	#-64,r0
+	extu.b	r0,r0			! 0xC0 -> 0x0A35F740 (numbering state)
+	mov.l	@(r0,r6),r0
+	cmp/eq	#1,r0
+	bt	1f
+	mov.l	@r6,r0			! 0x0A35F680 (configured PLAYER No., 0 = AUTO)
+	tst	r0,r0
+	bf	2f
+1:	mov	#-60,r0
+	extu.b	r0,r0			! 0xC4 -> 0x0A35F744 (assigned player number)
+	mov.l	@(r0,r6),r0
+2:	extu.b	r0,r6			! r6 = our effective player number
 	mov.l	ca_lcp,r7
 	mov	#1,r2			! r2 = the player being looked at
 cs_loop:
@@ -2423,18 +2433,28 @@ ml_media:	.long 0x0A35F80C	! the media records
 ! set_medium rebuild the index every pass (INFO pending vs Touch Cue's
 ! reselect). Clobbers r0-r2.
 canon_key:
+	mov.l	ck_own,r1		! stock 0x08401B38 effective player (fixes PLAYER No. = AUTO on LINK)
+	mov	#-64,r0
+	extu.b	r0,r0			! 0xC0 -> 0x0A35F740 (LINK numbering state)
+	mov.l	@(r0,r1),r0
+	cmp/eq	#1,r0
+	bt	ck_asn
+	mov.l	@r1,r0			! 0x0A35F680 (configured PLAYER No., 0 = AUTO)
+	tst	r0,r0
+	bf	ck_have
+ck_asn:
+	mov	#-60,r0
+	extu.b	r0,r0			! 0xC4 -> 0x0A35F744 (assigned LINK player number)
+	mov.l	@(r0,r1),r0
+ck_have:
 	mov	r4,r1
 	shlr8	r1			! player
 	mov	r4,r2
 	extu.b	r2,r2			! slot
-	mov.l	ck_own,r0
-	mov.l	@r0,r0
-	tst	r0,r0			! no number yet: everything is own
-	bt	1f
-	cmp/eq	r0,r1			! the own number: player 0
+	cmp/eq	r0,r1			! own effective player (or both 0): becomes player 0
 	bt	1f
 	tst	r1,r1
-	bf	2f			! another player: as given
+	bf	2f			! another player: keep as given (even if own == 0)
 1:	mov	#0,r1
 	tst	r2,r2			! no slot: the own USB if present, else SD
 	bf	2f
@@ -2465,7 +2485,29 @@ set_medium:
 	add	#1,r0			!   +0x24 tick of the TchAud loop's last pass   +0x28 its longest gap, ms
 	mov.l	r0,@(0x30,r1)		!   +0x2C passes that came more than 1 s after the one before
 	.endif				!   +0x30 set_medium calls (same medium included)   +0x34 tick of the last switch
-	bsr	canon_key		! one key per medium (the own USB is "player
+	mov.l	sm_med,r2		! if current medium was removed, invalidate MED+0, TP_PDB, TP_XS and kept handle FIRST
+	mov.l	@r2,r0
+	tst	r0,r0
+	bt	0f
+	mov.l	@(16,r2),r1
+	mov.l	@(8,r1),r0
+	cmp/eq	#2,r0
+	bt	0f
+	mov	#0,r1
+	mov.l	r1,@r2			! no medium
+	mov	#TP_PDB,r0
+	mov.l	r1,@(r0,r9)
+	mov	#TP_XS,r0
+	mov.l	r1,@(r0,r9)
+	mov.l	@(4,r2),r0		! clear own medium's kept handle ('C' at +8, 'B' at +12)
+	cmp/eq	#'C',r0
+	bf	sm_nc0
+	mov.l	r1,@(8,r2)
+sm_nc0:
+	cmp/eq	#'B',r0
+	bf	0f
+	mov.l	r1,@(12,r2)
+0:	bsr	canon_key		! one key per medium (the own USB is "player
 	nop				! 0, slot 3" whoever names it)
 	mov.l	r4,@-r15
 	bsr	medium_letter
@@ -2560,9 +2602,7 @@ sm_ok:	lds.l	@r15+,pr
 	rts
 	mov	#1,r0
 sm_fail:
-	mov.l	sm_med,r2
-	mov	#0,r0
-	mov.l	r0,@r2			! no medium
+	mov	#0,r0			! unavailable candidate: preserve any still-mounted active MED
 	lds.l	@r15+,pr
 	rts
 	nop
@@ -2610,18 +2650,36 @@ pre_medium:
 	ld	r0,D_PREVIEW
 	tst	r0,r0
 	bf	pm_out
-	bsr	browse_key		! (V4n28t: also after Touch Cue (TP_ID -1): it
+	mov.l	pm_med,r1		! if current medium was just removed, let idx_step clean up its kept handle first
+	mov.l	@r1,r0
+	tst	r0,r0
+	bt	1f
+	mov.l	@(16,r1),r1
+	mov.l	@(8,r1),r0
+	cmp/eq	#2,r0
+	bf	pm_out
+1:	bsr	browse_key		! (V4n28t: also after Touch Cue (TP_ID -1): it
 					! never runs in a list; an id left behind is
 					! forgotten below when the medium changes)
 	nop
 	tst	r4,r4			! no key yet (or one still settling)
 	bt	pm_out
+	bsr	canon_key		! canonicalize before comparing against canonical MED+0
+	nop
 	mov.l	pm_med,r1
 	mov.l	@r1,r0
 	cmp/eq	r0,r4			! already the current medium
 	bt	pm_out
+	mov.l	r4,@-r15		! check mounted before set_medium so an unmounted candidate never clobbers MED
+	bsr	medium_letter
+	nop
+	mov.l	@r15+,r4
+	tst	r0,r0
+	bt	pm_out
 	bsr	set_medium
 	nop
+	tst	r0,r0
+	bt	pm_out
 	mov	#0,r0			! another medium: the last INFO track's id
 	mov.l	r0,@(TP_ID,r9)		! means nothing here (ids repeat per export)
 pm_out:	lds.l	@r15+,pr
@@ -5052,7 +5110,7 @@ ix_notc:
 	bf	ix_none
 	mov	#0,r0
 	mov.l	r0,@(12,r1)
-ix_none:				! no medium chosen (yet / any more): the own USB
+ix_none:				! no medium chosen (yet / any more): try own USB, else settled browse medium
 	mov.l	@r1,r0
 	tst	r0,r0
 	bf	0f
@@ -5063,7 +5121,27 @@ ix_none:				! no medium chosen (yet / any more): the own USB
 	jsr	@r1
 	nop
 	tst	r0,r0
-	bt	ix_ret			! no such medium: nothing to index yet
+	bf	0f
+	ld	r0,D_PREVIEW		! no local USB: try settled browse medium (remote LINK with PREVIEW off)
+	tst	r0,r0
+	bf	ix_ret0
+	mova	ix_bkb,r0
+	mov.l	@r0,r1
+	add	r0,r1
+	jsr	@r1			! browse_key -> r4
+	nop
+	tst	r4,r4
+	bt	ix_ret0
+	mova	ix_smb,r0
+	mov.l	@r0,r1
+	add	r0,r1
+	jsr	@r1			! set_medium(r4)
+	nop
+	tst	r0,r0
+	bf	0f
+ix_ret0:
+	bra	ix_ret			! no such medium: nothing to index yet
+	nop
 0:	ld	r11,D_BUF
 	mov.w	ix_bpage,r0
 	add	r0,r11			! r11 = page buffer
@@ -5187,6 +5265,7 @@ ix_guard:	.word 8192
 ix_10s:		.word 10000
 	.p2align 2
 ix_smb:		.long set_medium - ix_smb
+ix_bkb:		.long browse_key - ix_bkb
 ix_mkb:		.long med_keep - ix_mkb
 ix_size:	.long 0x20000
 ix_med:		.long MED

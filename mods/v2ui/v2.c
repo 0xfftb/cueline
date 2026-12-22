@@ -7498,75 +7498,7 @@ static void popup(int force)
 }
 
 static void popup_sync(void);
-
-/* ---- letter jump (3000 video 36:48): a fast knob shows the cursor row's first letter, big ---- */
-static u32 lj_t[3], lj_until;
-static int lj_cur = -1, lj_on, lj_tgt;
-/* V3rc1: a glyph drawn s times larger (pixel blocks; the letter-jump box only) */
-static void draw_glyph_s(const struct font *f, int x, int y, u32 code, int s)
-{
-	const struct glyph *g = glyph(f, code);
-	int r, c, stride;
-	if (!g)
-		return;
-	stride = (g->w + 1) >> 1;
-	dmark(y, s * f->h + 3);
-	for (r = 0; r < f->h; r++) {
-		const u8 *src = f->px + g->off + r * stride;
-		for (c = 0; c < g->w; c++) {
-			int a = (c & 1) ? (src[c >> 1] & 15) : (src[c >> 1] >> 4);
-			if (a)
-				fill16(fb + (y + s * r) * W + x + s * c, s, ramp[a]),
-				fill16(fb + (y + s * r + 1) * W + x + s * c, s, ramp[a]),
-				fill16(fb + (y + s * r + 2) * W + x + s * c, s, ramp[a]);
-		}
-	}
-}
-static void letter_jump(int cursor_k, int y0, int rh)
-{
-	u32 now = now_ms();
-	(void)y0; (void)rh;
-	/* V3rc1: the list position, not the row on the page: MAIN's letter jump pages with the cursor kept
-	 * at the page's end */
-	if (cursor_k >= 0)
-		cursor_k += 8 * (int)(u32be(SLOT(0, 0) + 8) & 0xFFFF);
-	if (cursor_k != lj_cur) {
-		if (lj_cur >= 0) {
-			lj_t[0] = lj_t[1]; lj_t[1] = lj_t[2]; lj_t[2] = now;
-			if (lj_t[0] && now - lj_t[0] < 500)
-				lj_until = now + 600;
-		}
-		lj_cur = cursor_k;
-	}
-	if (cursor_k >= 0 && (s32)(lj_until - now) > 0) {
-		const volatile u8 *sl = SLOT(0, (cursor_k & 7) + 1);
-		u32 c = u16len(sl) ? u16be(sl + 0x2A) : ' ';
-		if (c >= 'a' && c <= 'z') c -= 32;
-		if (c == 0xFFFA && u16len(sl) > 1) c = u16be(sl + 0x2C);
-#ifdef V3E2
-		if (V3E_LJT >= 1 && V3E_LJT <= 26)	/* V3rc2: MAIN's target letter (latched while the box shows) */
-			lj_tgt = V3E_LJT;
-		if (lj_tgt)
-			c = 'A' - 1 + (u32)lj_tgt;
-#endif
-		fill(370, 186, 120, 110, C_POP);
-		frame(370, 186, 120, 110, 2, C_WHITE);
-		set_ramp(C_WHITE, C_POP);
-		{	/* V3rc1: the 3000's big letter -- f_m at 3x (f_xl has digits only) */
-			const struct glyph *g = glyph(&f_m, c);
-			int gw = g ? g->w : 10;
-			draw_glyph_s(&f_m, 430 - 3 * gw / 2, 241 - 3 * f_m.h / 2, c, 3);
-		}
-		lj_on = pend = 1;
-	} else if (lj_on) {
-		int i;
-		lj_on = 0;
-		lj_tgt = 0;
-		for (i = 12; i < 20; i++)
-			rk[0][i] = rk[1][i] = 0;
-		rk[0][20] = rk[1][20] = 0;
-	}
-}
+/* big letter modal removed */
 
 static void keyboard(void)
 {
@@ -8093,8 +8025,6 @@ static void browse(void)
 		nh_now += v2_nh[k];
 	if (nh_now != nh0)
 		rows_drawn = 1;
-	if (!search && !root)
-		letter_jump(cursor_k, y0, rh);
 	if (pop && pop_ours()) {	/* 2.01-a: a stock-drawn pop-up (pop_ours) is left to stock */
 		popup(rows_drawn);
 		popup_sync();

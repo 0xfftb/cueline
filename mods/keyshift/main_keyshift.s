@@ -256,7 +256,7 @@ gw_get:
 	tst	r0,r0
 	bf/s	2f
 	mov.l	r0,@(28,r1)		! (no word: overwritten just below)
-	mov.w	W_ky,r0
+	mov.w	W_ky0,r0
 	shll16	r0
 	mov.l	r0,@(28,r1)		! "KY", not valid
 	bsr	gw_gui			! the GUI's word, when it has one, replaces it
@@ -273,7 +273,7 @@ gw_gui:
 1:	mov.l	@r1,r0
 	mov	r0,r2
 	shlr16	r2
-	mov.w	W_ky,r0
+	mov.w	W_ky0,r0
 	cmp/eq	r0,r2
 	bt	2f
 	mov	#64,r0			! next slot: + 16 KB
@@ -287,6 +287,8 @@ gw_gui:
 	mov.l	L_base,r1
 	rts
 	mov.l	r0,@(28,r1)
+	.p2align 1
+W_ky0:	.short	0x4B59
 
 ! own_ld: r0 = the own loaded track (status +0x28 ^ +0x2C). Clobbers r1, r2.
 own_ld:
@@ -1386,7 +1388,7 @@ kx_fthr:		! Q30 2^((i - 49.5) / 1200), i = 0..98
 ! Update safety: *0x0A35DF3C == 1 checked on every entry.
 ! ---------------------------------------------------------------------------
 	.p2align 2
-	.global	bj_m32, bj_p32, bj_m16, bj_p16, bj_clr
+	.global	bj_m32, bj_p32, bj_m16, bj_p16, bj_clr, bj_avail, bj_tick
 bj_m32:
 	mov.l	B_boot,r0
 	mov.l	@r0,r0
@@ -1447,7 +1449,8 @@ bj_p16:
 	jmp	@r0
 	nop
 
-! bj_do(r4=0, r5=code 8..11, r6=level 0/1, r3=bit 1/2/4/8): edge-only writes to 0x084E19C0
+! bj_do(r4=0, r5=code 8..11, r6=level 0/1, r3=bit 1/2/4/8): edge-only writes to 0x084E19C0.
+! Panel task is the sole writer of bj_held (+0), bj_t0 (+4), bj_gen (+8).
 bj_do:
 	mov.l	B_held,r1
 	mov.l	@r1,r2
@@ -1464,8 +1467,14 @@ bj_do:
 	nop
 1:	tst	r6,r6
 	bt	9f
+	mov.l	B_tick,r0
+	mov.l	@r0,r0
+	mov.l	r0,@(4,r1)		! bj_t0 = press tick (ms)
+	mov.l	@(8,r1),r0
+	add	#1,r0
+	mov.l	r0,@(8,r1)		! bj_gen++ (invalidates any prior wait)
 	or	r3,r2
-	mov.l	r2,@r1
+	mov.l	r2,@r1			! publish held bit last
 	mov.l	B_req,r0
 	jmp	@r0
 	nop
@@ -1504,15 +1513,168 @@ bc_st:
 	jmp	@r0
 	nop
 
+! bj_avail(r4=dir, r5=flag): wraps FUN_B (0x08429BB0) at 0x084418D8 (r14 = beat-jump code 0..13).
+! Never alters r0 (stock buffer check remains 100% intact). If a held physical button (codes 8..11)
+! was rejected solely for insufficient buffered audio and is within 3000 ms of press, arms bj_tick
+! to retry every 50 ms while held. Player task is the sole writer of bj_wcode (+12), bj_wrt (+16), bj_wgen (+20).
+bj_avail:
+	mov.l	B_boot,r0
+	mov.l	@r0,r0
+	cmp/eq	#1,r0
+	bt	1f
+	mov.l	B_funb,r0
+	jmp	@r0
+	nop
+1:	sts.l	pr,@-r15
+	mov.l	B_funb,r0
+	jsr	@r0			! r0 = available beats (r14 preserved)
+	nop
+	mov	r14,r1
+	add	#-8,r1
+	mov	#4,r2
+	cmp/hs	r2,r1			! physical codes 8..11 only
+	bt	ba_out
+	mov	#16,r3
+	mov	#2,r2
+	cmp/hs	r2,r1			! codes 10..11 = 32 beats, 8..9 = 16 beats
+	bf	2f
+	mov	#32,r3
+2:	cmp/ge	r3,r0			! enough audio buffered? -> jump will run, nothing to wait for
+	bt	ba_out
+	mov	#1,r2
+	tst	r1,r1
+	bt	4f
+3:	shll	r2
+	dt	r1
+	bf	3b
+4:	mov.l	B_held,r1		! panel-owned: +0 held, +4 t0, +8 gen; player-owned: +12 wcode, +16 wrt, +20 wgen
+	mov.l	@(8,r1),r5		! snapshot gen before held/t0
+	mov.l	@r1,r3
+	tst	r2,r3			! button still physically held?
+	bt	ba_out
+	mov.l	B_tick,r3
+	mov.l	@r3,r3			! r3 = now
+	mov.l	@(4,r1),r4		! r4 = press t0
+	mov	r3,r2
+	sub	r4,r2			! elapsed = now - t0
+	mov.w	B_3000,r4
+	cmp/hs	r4,r2
+	bt	ba_out			! already waited >= 3000 ms
+	mov.l	r5,@(20,r1)		! bj_wgen = gen
+	mov.l	r3,@(16,r1)		! bj_wrt  = now
+	mov.l	r14,@(12,r1)		! bj_wcode = code (8..11)
+ba_out:
+	lds.l	@r15+,pr
+	rts
+	nop
+
+! bj_tick(): wraps 0x084423B4 at 0x084485E4 inside the player task's periodic tick (0x084484B8).
+! Retries a buffer-rejected held physical beat jump every 50 ms (up to 3000 ms) by resetting
+! *(0x10DE00D4) = 15 and re-running stock's beat-jump consumer 0x084414A0().
+bj_tick:
+	sts.l	pr,@-r15
+	mov.l	B_23b4,r0
+	jsr	@r0			! run stock 0x084423B4 first
+	nop
+	mov.l	B_boot,r0
+	mov.l	@r0,r0
+	cmp/eq	#1,r0
+	bf	bt_out
+	mov.l	B_held,r1
+	mov.l	@(12,r1),r4		! r4 = bj_wcode
+	tst	r4,r4
+	bt	bt_out			! fast path: idle
+	mov.l	@(20,r1),r0		! bj_wgen
+	mov.l	@(8,r1),r2		! current bj_gen
+	cmp/eq	r2,r0
+	bf	bt_clr			! newer press superseded this wait
+	mov	r4,r0
+	add	#-8,r0
+	mov	#4,r2
+	cmp/hs	r2,r0
+	bt	bt_clr
+	mov	#1,r2
+	tst	r0,r0
+	bt	2f
+1:	shll	r2
+	dt	r0
+	bf	1b
+2:	mov.l	@r1,r0			! bj_held
+	tst	r2,r0
+	bt	bt_clr			! button released
+	mov.l	B_tick,r3
+	mov.l	@r3,r3			! r3 = now
+	mov.l	@(4,r1),r2		! bj_t0
+	mov	r3,r0
+	sub	r2,r0
+	mov.w	B_3000,r2
+	cmp/hs	r2,r0
+	bt	bt_clr			! 3000 ms timeout reached
+	mov.l	@(16,r1),r2		! bj_wrt
+	mov	r3,r0
+	sub	r2,r0
+	mov	#50,r2
+	cmp/hs	r2,r0
+	bf	bt_out			! wait 50 ms between retries
+	mov.l	B_pnd,r0		! if a real panel-change pass is pending (*0x0B058888 != 0), wait a tick
+	mov.b	@r0,r0
+	tst	r0,r0
+	bf	bt_out
+	mov.l	B_busy,r0		! if a player command is in flight (*0x0AC9F0DC != 0), wait a tick
+	mov.l	@r0,r0
+	tst	r0,r0
+	bf	bt_out
+	mov.l	B_top,r0		! verify stock's held-button stack top (*0x0B05685C) is still our code
+	mov.l	@r0,r0
+	cmp/eq	r4,r0
+	bf	bt_clr
+	mov	#0,r0			! clear wcode before retry; bj_avail re-arms it ONLY if still short on buffer
+	mov.l	r0,@(12,r1)
+	mov.l	B_last,r2		! reset last-consumed code (*0x10DE00D4) = 15 so 0x084414A0 sees a fresh press
+	mov	#15,r0
+	mov.l	r0,@r2
+	sts	fpscr,r0		! match stock 0x08447064 fpscr hygiene (PR=0, SZ=0)
+	mov.l	B_fmsk,r2
+	and	r2,r0
+	lds	r0,fpscr
+	mov.l	B_cons,r0
+	jsr	@r0			! re-run stock beat-jump consumer 0x084414A0()
+	nop
+	bra	bt_out
+	nop
+bt_clr:
+	mov	#0,r0
+	mov.l	r0,@(12,r1)
+bt_out:
+	lds.l	@r15+,pr
+	rts
+	nop
+
+	.p2align 1
+B_3000:	.short	3000
 	.p2align 2
 B_boot:	.long	0x0A35DF3C
 B_held:	.long	bj_held
+B_tick:	.long	0x0B0C5258		! 1 ms system tick
 B_req:	.long	0x084E19C0
 B_c32l:	.long	0x084E15DC
 B_c32r:	.long	0x084E15C8
 B_c16l:	.long	0x084E1604
 B_c16r:	.long	0x084E15F0
-bj_held: .long	0
+B_funb:	.long	0x08429BB0		! stock FUN_B (available beats)
+B_23b4:	.long	0x084423B4		! stock player periodic tick subroutine
+B_cons:	.long	0x084414A0		! stock beat-jump consumer
+B_pnd:	.long	0x0B058888		! panel-change pending byte
+B_busy:	.long	0x0AC9F0DC		! player command busy word
+B_top:	.long	0x0B05685C		! stock held beat-jump stack top
+B_last:	.long	0x10DE00D4		! stock last-consumed beat-jump code
+B_fmsk:	.long	0xFFE7FFFF		! stock fpscr mask
+bj_held: .long	0			! +0  panel-written: held bitmask (bits 0..3 = codes 8..11)
+bj_t0:	.long	0			! +4  panel-written: press tick (ms)
+bj_gen:	.long	0			! +8  panel-written: press generation counter
+bj_wcode: .long	0			! +12 player-written: waiting code (8..11), 0 = idle
+bj_wrt:	.long	0			! +16 player-written: last retry tick (ms)
+bj_wgen: .long	0			! +20 player-written: snapshot of bj_gen
 
 	.global	ks_end
 ks_end:

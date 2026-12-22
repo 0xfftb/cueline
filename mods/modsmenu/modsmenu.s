@@ -2576,65 +2576,8 @@ vt_khook:
 	mov.l	vh_kbh,r1
 	mov	#1,r0
 	mov.l	r0,@r1
-8:	mov	r6,r0
-	cmp/pz	r0
-	bt	3f
-	neg	r0,r0
-3:	mov	#VT_LJ,r1
-	cmp/hs	r1,r0
-	bf	vh_stock
-	mov.l	vh_ui,r1
-	mov.l	@r1,r0
-	cmp/eq	#2,r0
-	bf	vh_stock
-	mov.l	@(12,r1),r2		! pop-up menu, keyboard (both flags as vt_hit)
-	mov	#0x54,r0
-	mov.l	@(r0,r1),r0
-	or	r0,r2
-	mov.l	vh_kb2,r0
-	mov.l	@r0,r0
-	or	r0,r2
-	tst	r2,r2
-	bf	vh_stock
-	mov.l	vh_scr,r1
-	mov.b	@r1,r0
-	cmp/eq	#3,r0
-	bt	4f
-	cmp/eq	#4,r0
-	bf	vh_stock
-	mov.l	vh_sort,r1		! live side 1 slot 0's icon = the sort key
-	mov.w	@r1,r0
-	extu.w	r0,r0
-	mov.w	vh_a1,r1
-	sub	r1,r0
-	mov	#2,r1
-	cmp/hs	r1,r0
-	bt	vh_stock
-4:	mov.l	vh_lj,r1		! (V3rc3: big lists too -- the jump is a search now)
-	mov	#1,r0
-	cmp/pz	r6
-	bt	5f
-	mov	#-1,r0
-5:	mov.l	@r1,r2			! a jump under way the same way: one letter more (at most 3
-	tst	r2,r2			! pending: a fast spin walks the letters, as on the 3000)
-	bt	6f
-	mov.l	@(12,r1),r2
-	cmp/eq	r0,r2
-	bf	6f
-	mov.l	@(24,r1),r0
-	mov	#3,r2
-	cmp/hs	r2,r0
-	bt	vh_swal
-	add	#1,r0
-	bra	vh_swal
-	mov.l	r0,@(24,r1)
-6:	mov.l	r0,@(LJ_DIR,r1)		! direction
-	mov	#0,r0
-	mov.l	r0,@(LJ_PEND,r1)	! nothing pending
-	mov.l	r0,@(LJ_PH,r1)		! start
-	mov.l	r0,@(LJ_REQ,r1)
-	mov	#1,r0
-	mov.l	r0,@r1			! active
+8:	bra	vh_stock		! letter jump disabled: let stock 0x084D2210 handle smooth x5 fast scrolling
+	nop
 vh_swal:
 	mov	r4,r5			! swallowed: d = 0
 vh_stock:
@@ -2995,8 +2938,19 @@ v3e_pub:
 	mov.l	@r7,r3			! the listed medium (canonical key)
 	tst	r3,r3
 	bt	8f
-	mov.l	vp_own,r0
-	mov.l	@r0,r1			! r1 = own player number
+	mov.l	vp_own,r1		! stock 0x08401B38 effective player (handles PLAYER No. = AUTO)
+	mov	#-64,r0
+	extu.b	r0,r0			! 0xC0 -> 0x0A35F740
+	mov.l	@(r0,r1),r0
+	cmp/eq	#1,r0
+	bt	0f
+	mov.l	@r1,r0
+	tst	r0,r0
+	bf	9f
+0:	mov	#-60,r0
+	extu.b	r0,r0			! 0xC4 -> 0x0A35F744
+	mov.l	@(r0,r1),r0
+9:	mov	r0,r1			! r1 = own effective player number
 	mov	r3,r0
 	shlr8	r0
 	tst	r0,r0
@@ -4052,9 +4006,19 @@ v32_pub:
 	mov	#0x40,r0
 	shll8	r0
 	or	r0,r2
-1:	mov.l	v32_own,r1
+1:	mov.l	v32_own,r1		! stock 0x08401B38 effective player (handles PLAYER No. = AUTO)
+	mov	#-64,r0
+	extu.b	r0,r0			! 0xC0 -> 0x0A35F740
+	mov.l	@(r0,r1),r0
+	cmp/eq	#1,r0
+	bt	7f
 	mov.l	@r1,r3
-	mov	r3,r0
+	tst	r3,r3
+	bf	8f
+7:	mov	#-60,r0
+	extu.b	r0,r0			! 0xC4 -> 0x0A35F744
+	mov.l	@(r0,r1),r3
+8:	mov	r3,r0
 	add	#-1,r0
 	mov	#6,r1
 	cmp/hs	r1,r0

@@ -25,17 +25,30 @@
 ! The macros are position independent, carry their own literals (jumped over) and use no MACL.
 
 	.equ	OWN_SLOT, 0x0B53D828	! the last status packet seen (see above): never read it directly
-	.equ	OWN_PNO, 0x0A35F680	! this deck's player number (1..6), 0 = none assigned yet
+	.equ	OWN_PNO, 0x0A35F680	! configured PLAYER No. (0 = AUTO, 1..6 = fixed)
+	.equ	OWN_NST, 0x0A35F740	! LINK numbering state (1 = assigned)
+	.equ	OWN_ASN, 0x0A35F744	! assigned LINK player number (1..6)
 	.equ	LINK_TAB, 0x0A371D3C	! the LINK status table, by player NUMBER
 	.equ	LINK_STRIDE, 0x124
 
 ! own_rec rD, rT: rD = this deck's own status record. rT != 0: the table's record (rekordbox id native);
-! rT == 0: no player number yet, the slot (rekordbox id big-endian). The byte fields +0x28 / +0x29 / +0x2A /
-! +0x89 read the same in both. Clobbers only rD, rT and T.
+! rT == 0: no player number yet, the slot (rekordbox id big-endian). Uses stock 0x08401B38 effective-player
+! logic so PLAYER No. = AUTO (0x0A35F680 == 0) reads the assigned number at 0x0A35F744. Clobbers only rD, rT and T.
 	.macro	own_rec rD, rT
-	mov.l	.Lown_p\@,\rT
-	mov.l	.Lown_s\@,\rD
+	mov.l	.Lown_st\@,\rT
 	mov.l	@\rT,\rT
+	mov	#1,\rD
+	cmp/eq	\rD,\rT
+	bt	.Lown_a\@
+	mov.l	.Lown_p\@,\rT
+	mov.l	@\rT,\rT
+	tst	\rT,\rT
+	bf	.Lown_h\@
+.Lown_a\@:
+	mov.l	.Lown_as\@,\rT
+	mov.l	@\rT,\rT
+.Lown_h\@:
+	mov.l	.Lown_s\@,\rD
 	tst	\rT,\rT
 	bt	.Lown_x\@		! no number: alone on the wire, the slot IS our packet
 	mov	\rT,\rD
@@ -52,6 +65,8 @@
 	add	\rT,\rD
 	.p2align 2
 .Lown_p\@:	.long	OWN_PNO
+.Lown_st\@:	.long	OWN_NST
+.Lown_as\@:	.long	OWN_ASN
 .Lown_s\@:	.long	OWN_SLOT
 .Lown_t\@:	.long	LINK_TAB
 .Lown_x\@:
